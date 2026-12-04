@@ -20,7 +20,9 @@ from v297_provider_intelligence import validate_exclusions
 from v243_contribution import export_contribution
 from runtime_paths import program_folder
 from v250_manager import record_created_file, filter_selected_tracks
+from v260_studio import TIMED, TIMESTAMP, decode_lyric_bytes
 from incremental_library import AUDIO_EXTENSIONS, safe_audio_files, IncrementalLibrary
+import errno
 import hashlib
 import sqlite3
 import shutil
@@ -43,6 +45,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 from g2g_integration import G2GManager, GREEK as G2G_GREEK, english_skip as g2g_english_skip
 
 try:
@@ -1087,21 +1090,26 @@ def lrc_lines(text):
     preserved for human review. Original lyrics are never modified on disk.
     """
     if not isinstance(text,str) or len(text)>2_000_000:return []
+    text = text.lstrip('\ufeff')
     match=re.search(r'^\s*\[offset:\s*([+-]?\d+)\s*\]\s*$',text,re.I|re.M)
     offset_ms=int(match.group(1)) if match else 0
     if abs(offset_ms)>120000:return []
     result=[];seen=set()
     for line in text.splitlines():
-        m=re.match(r'^\s*\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.*)$',line)
-        if not m or int(m.group(2))>=60:continue
-        fraction=(m.group(3) or '')
-        stamp=int(m.group(1))*60+int(m.group(2))+(int(fraction)/(10**len(fraction)) if fraction else 0)+offset_ms/1000
-        if not 0<=stamp<=36000:continue
-        content=re.sub(r'<\d{1,3}:\d{2}(?:\.\d+)?>','',m.group(4))
+        row = TIMED.fullmatch(line.lstrip())
+        if row is None:continue
+        content=re.sub(r'<\d{1,3}:\d{2}(?:\.\d+)?>','',row.group(2))
         content=re.sub(r'\{agent:[^}]*\}','',content).strip()
-        key=(round(stamp*100),content)
-        if key not in seen:
-            seen.add(key);result.append((stamp,content))
+        for match in TIMESTAMP.finditer(row.group(1)):
+            minutes, seconds, fraction = match.groups()
+            if int(seconds) >= 60:continue
+            millis = (60 * int(minutes) + int(seconds)) * 1000 + int((fraction or "").ljust(3, "0"))
+            stamp = (millis + offset_ms) / 1000
+            if not 0 <= stamp <= 36000:continue
+            key = (round(stamp * 100), content)
+            if key not in seen:
+                seen.add(key)
+                result.append((stamp, content))
     return sorted(result,key=lambda item:item[0])
 
 
@@ -1246,8 +1254,7 @@ def export_review_candidates(track,rnd,review,review_folder=None):
                     position+=1
                     continue
                 try:
-                    with target.open('x',encoding='utf-8',newline='\n') as out:
-                        out.write(body)
+                    _write_exclusive_lrc(target, body.encode('utf-8'))
                     saved_path=str(target)
                     body_to_path[body]=saved_path
                     try:record_created_file(target)
@@ -1278,21 +1285,39 @@ def _numbered_promotion_candidates(candidate, stem):
     return sorted(alternatives,key=lambda item:item[0])
 
 
-def _write_exclusive_lrc(target, payload):
-    """Write a complete file without overwriting. Remove only our partial write."""
-    import os
-    created=False
+def _write_new_bytes(target, payload):
+    stream = target.open('xb')
     try:
-        with target.open('xb') as output:
-            created=True
-            output.write(payload)
-            output.flush()
-            os.fsync(output.fileno())
-    except OSError:
-        if created:
-            try:target.unlink()
-            except OSError:pass
+        with stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        target.unlink(missing_ok=True)
         raise
+
+
+def _write_exclusive_lrc(target, payload):
+    """Publish completed lyrics without replacing any existing destination."""
+    staged = target.parent / ('.lrc-' + uuid4().hex + '.tmp')
+    _write_new_bytes(staged, payload)
+    try:
+        if os.name == 'nt':
+            # Windows rename fails if another writer already created the target.
+            staged.rename(target)
+        else:
+            try:
+                os.link(staged, target)
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+                    raise
+                # Some removable POSIX volumes do not support hard links.
+                _write_new_bytes(target, payload)
+    finally:
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError as error:
+            print(f'Warning: could not remove temporary lyric file {staged.name}: {error}', flush=True)
 
 
 def _shift_promotion_alternatives(candidate, stem, alternatives):
@@ -1344,7 +1369,7 @@ def promote_candidate_file(candidate):
     if target.exists():return 'SKIPPED','existing .lrc preserved (never overwrite)'
     try:
         raw=candidate.read_bytes()
-        lyrics=raw.decode('utf-8-sig')
+        lyrics=decode_lyric_bytes(raw)
     except (OSError,UnicodeError) as ex:
         return 'ERROR',f'cannot read candidate: {ex}'
     if not plausible_lrc(lyrics,0):
@@ -2062,8 +2087,7 @@ def save_hit(track,hit):
     target=track.with_suffix('.lrc')
     clean=sanitize_lrc(hit.lyrics)
     if not plausible_lrc(clean,0):raise ValueError('Malformed LRC after sanitization')
-    with target.open('x',encoding='utf-8',newline='\n') as output:
-        output.write(clean)
+    _write_exclusive_lrc(target, clean.encode('utf-8'))
     try:record_created_file(target)
     except (OSError,ValueError) as ex:print('      WARNING: LRC not added to undo journal:',ex,flush=True)
 
@@ -2343,6 +2367,7 @@ def run_offline_lrclib_folder(folder):
                     break
                 print(f'[{i}/{len(eligible)}] {track.name}',flush=True)
                 start=time.monotonic(); review=CandidateReview();outcome='NOT_FOUND';detail='';hit=None
+                rows = []
                 try:
                     if track.with_suffix('.lrc').exists():
                         outcome='EXISTS';detail='Already has .lrc (skipped)'
@@ -2665,7 +2690,6 @@ def main():
     if selected_manifest:
         # An explicit retry must not reuse previous NO_MATCH checkpoints or
         # overwrite the normal scan's resumable checkpoint history.
-        from uuid import uuid4
         run_token=os.environ.get('LRC_SESSION_ID') or uuid4().hex
         if not re.fullmatch(r'[a-f0-9]{32}',run_token):raise ValueError('Invalid selective session id')
         checkpoint.path=folder/('LRC_Selective_Checkpoint_'+run_token+'.jsonl')

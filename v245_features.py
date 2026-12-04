@@ -16,6 +16,7 @@ from pathlib import Path
 
 AUDIO_EXTS = frozenset(('.mp3', '.flac', '.m4a', '.mp4', '.ogg', '.opus', '.wav'))
 VERSION = '2.9.9'
+DISPLAY_VERSION = '3.0.0 RC1'
 MAX_TRACKS = 100_000
 MAX_LRC_BYTES = 150_000
 STAMP = re.compile(r'\[(\d{1,4}):([0-5]\d)\.(\d{2,3})\]')
@@ -97,9 +98,11 @@ def parse_version(tag):
     return tuple(map(int, m.groups())) if m else None
 
 
-def check_github_update(current=VERSION, opener=None):
+def check_github_update(current=DISPLAY_VERSION, opener=None):
     """Manual, opt-in request to official repository; no file data transmitted."""
-    if parse_version(current) is None:
+    version, separator, candidate = str(current).partition(' RC')
+    installed = parse_version(version)
+    if installed is None or (separator and not re.fullmatch(r'[1-9]\d*', candidate)):
         raise ValueError('Current application version is invalid')
     url = 'https://api.github.com/repos/DimitrisLai/LRC-Bulk-Finder/releases/latest'
     req = urllib.request.Request(url, headers={'Accept': 'application/vnd.github+json',
@@ -117,12 +120,14 @@ def check_github_update(current=VERSION, opener=None):
     link = str(data.get('html_url', ''))
     if not link.startswith('https://github.com/DimitrisLai/LRC-Bulk-Finder/releases/'):
         raise ValueError('GitHub returned an unexpected release URL')
-    return {'latest': version, 'newer': parsed > parse_version(current), 'url': link}
+    newer = parsed > installed or (bool(separator) and parsed == installed)
+    return {'latest': version, 'newer': newer, 'url': link}
 
 
 def diagnostic_text(*, frozen=False, worker_exists=None, profiles=None):
     """No paths, environment variables, filenames, usernames or lyric text."""
-    lines = ['LRC Bulk Finder — local diagnostic summary', 'Application version: ' + VERSION,
+    lines = ['LRC Bulk Finder — local diagnostic summary', 'Application version: ' + DISPLAY_VERSION,
+             'Search engine version: ' + VERSION,
              'OS: ' + platform.system(), 'Architecture: ' + platform.machine(),
              'Python: ' + platform.python_version(), 'Standalone build: ' + ('yes' if frozen else 'no')]
     if worker_exists is not None:

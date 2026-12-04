@@ -73,7 +73,7 @@ class SearchCheckpoint:
                 return None
             if record.get('status') in ('SAVED','EXISTS') and not path.with_suffix('.lrc').is_file():
                 return None
-            if record.get('status') in ('INTERRUPTED','SERVER_ERROR'):
+            if record.get('status') in ('INTERRUPTED','SERVER_ERROR','DEFERRED_RATE_LIMIT'):
                 return None
         except OSError:
             return None

@@ -2,15 +2,16 @@ name: Windows preview, startup and STOP verification
 
 on:
   push:
-    branches: [fix/v300-startup-audit-alpha5, fix/v300-candidate-review-alpha6]
+    branches: [fix/v300-startup-audit-alpha5, fix/v300-candidate-review-alpha6, release/v3.0.0-rc.1]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
-  PREVIEW: ${{ github.ref_name == 'fix/v300-candidate-review-alpha6' && '6' || '5' }}
-  ZIP_STEM: ${{ github.ref_name == 'fix/v300-candidate-review-alpha6' && 'LRC_Bulk_Finder_v3_Alpha6_Candidate_Review_Windows_Test' || 'LRC_Bulk_Finder_v3_Alpha5_Startup_STOP_Windows_Test' }}
+  PREVIEW: ${{ github.ref_name == 'release/v3.0.0-rc.1' && 'RC1' || github.ref_name == 'fix/v300-candidate-review-alpha6' && 'ALPHA6' || 'ALPHA5' }}
+  TAG: ${{ github.ref_name == 'release/v3.0.0-rc.1' && 'v3.0.0-rc.1' || github.ref_name == 'fix/v300-candidate-review-alpha6' && 'v3.0.0-alpha.6' || 'v3.0.0-alpha.5' }}
+  ZIP_STEM: ${{ github.ref_name == 'release/v3.0.0-rc.1' && 'LRC_Bulk_Finder_v3_0_0_RC1_Windows' || github.ref_name == 'fix/v300-candidate-review-alpha6' && 'LRC_Bulk_Finder_v3_Alpha6_Candidate_Review_Windows_Test' || 'LRC_Bulk_Finder_v3_Alpha5_Startup_STOP_Windows_Test' }}
 
 concurrency:
   group: windows-preview-${{ github.ref }}
@@ -90,31 +91,31 @@ jobs:
       - name: Real frozen Control Center STOP with inherited stdout and 5000 candidates
         shell: pwsh
         run: |
-          python -c "import subprocess,pathlib,json; p=pathlib.Path('dist/alpha${{ env.PREVIEW }}-frozen-stop.json').resolve(); r=subprocess.run([str(pathlib.Path('dist/LRC_Control_Center.exe').resolve()),'--qa-stop-smoke',str(p)],check=False,timeout=240); d=json.loads(p.read_text(encoding='utf-8')); print(json.dumps(d,indent=2)); assert r.returncode==0 and d['passed']"
+          python -c "import subprocess,pathlib,json; p=pathlib.Path('dist/${{ env.PREVIEW }}-frozen-stop.json').resolve(); r=subprocess.run([str(pathlib.Path('dist/LRC_Control_Center.exe').resolve()),'--qa-stop-smoke',str(p)],check=False,timeout=240); d=json.loads(p.read_text(encoding='utf-8')); print(json.dumps(d,indent=2)); assert r.returncode==0 and d['passed']"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preserve frozen STOP evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Alpha${{ env.PREVIEW }}-frozen-STOP-evidence
-          path: dist/alpha${{ env.PREVIEW }}-frozen-stop.json
+          name: ${{ env.PREVIEW }}-frozen-STOP-evidence
+          path: dist/${{ env.PREVIEW }}-frozen-stop.json
           if-no-files-found: warn
       - name: Real frozen startup readers, discovery and GUI STOP
         shell: pwsh
         run: |
-          python -c "import subprocess,pathlib,json; p=pathlib.Path('dist/alpha${{ env.PREVIEW }}-startup.json').resolve(); r=subprocess.run([str(pathlib.Path('dist/LRC_Control_Center.exe').resolve()),'--qa-startup-smoke',str(p)],check=False,timeout=240); d=json.loads(p.read_text(encoding='utf-8')); print(json.dumps(d,indent=2)); assert r.returncode==0 and d['passed']"
+          python -c "import subprocess,pathlib,json; p=pathlib.Path('dist/${{ env.PREVIEW }}-startup.json').resolve(); r=subprocess.run([str(pathlib.Path('dist/LRC_Control_Center.exe').resolve()),'--qa-startup-smoke',str(p)],check=False,timeout=240); d=json.loads(p.read_text(encoding='utf-8')); print(json.dumps(d,indent=2)); assert r.returncode==0 and d['passed']"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preserve frozen startup evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Alpha${{ env.PREVIEW }}-frozen-startup-evidence
-          path: dist/alpha${{ env.PREVIEW }}-startup.json
+          name: ${{ env.PREVIEW }}-frozen-startup-evidence
+          path: dist/${{ env.PREVIEW }}-startup.json
           if-no-files-found: warn
       - name: Create preview-only standalone ZIP + checksum
         shell: pwsh
         run: |
-          python BUILD_V300_ALPHA${{ env.PREVIEW }}.py
+          python BUILD_V300_${{ env.PREVIEW }}.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Retain standalone Windows stage 1 test download
         uses: actions/upload-artifact@v4
@@ -127,7 +128,7 @@ jobs:
           retention-days: 30
 
   publish-preview:
-    if: github.repository == 'DimitrisLai/LRC-Bulk-Finder' && (github.ref_name == 'fix/v300-candidate-review-alpha6' || github.ref_name == 'fix/v300-startup-audit-alpha5')
+    if: github.repository == 'DimitrisLai/LRC-Bulk-Finder' && (github.ref_name == 'release/v3.0.0-rc.1' || github.ref_name == 'fix/v300-candidate-review-alpha6' || github.ref_name == 'fix/v300-startup-audit-alpha5')
     permissions:
       contents: write
     needs: windows-preview
@@ -144,7 +145,7 @@ jobs:
           set -euo pipefail
           cd publish-assets
           sha256sum -c "$ZIP_STEM.zip.sha256"
-      - name: Publish a distinct, clearly labeled alpha release only
+      - name: Publish the verified Windows prerelease
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -154,14 +155,14 @@ jobs:
             echo 'Source changed after this build; do not publish an obsolete preview.'
             exit 0
           fi
-          if gh release view "v3.0.0-alpha.$PREVIEW" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo 'Alpha release already exists; leaving all published assets intact.'
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'Prerelease already exists; leaving published assets intact.'
             exit 0
           fi
-          gh release create "v3.0.0-alpha.$PREVIEW" \
+          gh release create "$TAG" \
             "publish-assets/$ZIP_STEM.zip" \
             "publish-assets/$ZIP_STEM.zip.sha256" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "LRC Bulk Finder — Windows test (Alpha $PREVIEW)" \
-            --notes-file "README_V300_ALPHA$PREVIEW.md" --prerelease --latest=false
-          gh release view "v3.0.0-alpha.$PREVIEW" --repo "$GITHUB_REPOSITORY" --json tagName,url
+            --title "LRC Bulk Finder $TAG for Windows" \
+            --notes-file "README_V300_$PREVIEW.md" --prerelease --latest=false
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,url

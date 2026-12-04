@@ -17,7 +17,7 @@ FILES = (
     "README_STANDALONE_EXE_V2_9_9.txt",
     "README_V300_STAGE1_TEST.md", "README_V300_FAST_HOTFIX.md", "README_V300_FAST_STOP.md",
 )
-def main(*, name=None, files=None):
+def main(*, name=None, files=None, readme="README_V300_STAGE1_TEST.md", marker=b"Stage 1"):
     import LRC_Bulk_Finder
     files = FILES if files is None else files
     assert LRC_Bulk_Finder.VERSION == "2.9.9", "Do not silently change stable engine version"
@@ -39,7 +39,7 @@ def main(*, name=None, files=None):
         assert all(".." not in Path(name).parts and not name.startswith("/") for name in names)
         assert not any(n.lower().endswith((".mp3",".wav",".flac",".ogg",".mp4",".m4a"))
                        for n in names)
-        assert b"Stage 1" in archive.read("README_V300_STAGE1_TEST.md")
+        assert marker in archive.read(readme)
     digest = sha256(destination.read_bytes()).hexdigest()
     destination.with_name(destination.name + ".sha256").write_text(
         f"{digest}  {destination.name}\n", encoding="ascii")

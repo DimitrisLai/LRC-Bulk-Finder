@@ -45,7 +45,7 @@ from ui_locale import GuiLocale, read_language, save_language
 from ui_appearance import read_mode, save_mode, install_theme, refresh_native_widgets, PALETTES
 from ui_translations import UI_EL
 from v250_manager import start_session
-from v245_features import VERSION as APP_VERSION
+from v245_features import DISPLAY_VERSION as APP_VERSION
 from v245_gui import V245Mixin
 from v290_smart_gui import V290Mixin
 
@@ -287,8 +287,6 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
                   style="HeroSubtitle.TLabel").grid(row=1,column=1,sticky="nw",pady=(1,0))
         ttk.Label(header,text=f"v{APP_VERSION}",style="HeroMeta.TLabel").grid(
             row=0,column=2,sticky="e",padx=(6,24))
-        ttk.Label(header,text="Alpha 6 — Candidate Review",style="HeroMeta.TLabel").grid(
-            row=1,column=2,sticky="e",padx=(6,24))
         self.appearance_choice=tk.StringVar(
             value=("Σκοτεινό" if self.gui_locale.language=="el" else "Dark")
                   if self.appearance_mode=="dark" else

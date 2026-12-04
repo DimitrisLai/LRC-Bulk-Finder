@@ -52,14 +52,14 @@ class GuiStartupTests(unittest.TestCase):
         self.root.withdraw()
         self.addCleanup(self.root.destroy)
     def test_initial_title_matches_installed_version(self):
-        self.assertEqual(self.root.title(),"LRC Bulk Finder v2.9.9 — Control Center")
+        self.assertEqual(self.root.title(),"LRC Bulk Finder v3.0.0 RC1 — Control Center")
     def test_greek_english_changes_cannot_revert_title(self):
         self.root.language_choice.set("Ελληνικά")
         self.root._language_selected()
-        self.assertEqual(self.root.title(),"LRC Bulk Finder v2.9.9 — Control Center")
+        self.assertEqual(self.root.title(),"LRC Bulk Finder v3.0.0 RC1 — Control Center")
         self.root.language_choice.set("English")
         self.root._language_selected()
-        self.assertEqual(self.root.title(),"LRC Bulk Finder v2.9.9 — Control Center")
+        self.assertEqual(self.root.title(),"LRC Bulk Finder v3.0.0 RC1 — Control Center")
         self.assertEqual(len(self.root.notebook.tabs()),8)
         self.assertEqual(len(self.root.studio_tabs.tabs()),5)
 
