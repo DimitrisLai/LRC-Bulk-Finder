@@ -16,7 +16,7 @@ from tkinter import ttk, scrolledtext
 
 from v245_features import (scan_library, inventory_counts, export_inventory,
     check_github_update, save_diagnostics, shift_lrc_timestamps, save_shifted_candidate,
-    MAX_LRC_BYTES, VERSION)
+    MAX_LRC_BYTES, DISPLAY_VERSION)
 from runtime_paths import program_folder
 from search_profiles import DEFAULT
 from v250_gui import V250Mixin
@@ -126,9 +126,9 @@ class V245Mixin(V250Mixin):
         self.update_notice.set('Checking the official GitHub release...')
         def job():
             try:
-                result=check_github_update(VERSION)
+                result=check_github_update(DISPLAY_VERSION)
                 text=('New version available: '+result['latest'] if result['newer']
-                      else 'You already have the latest version ('+VERSION+').')
+                      else 'Installed: '+DISPLAY_VERSION+' | Latest public release: '+result['latest'])
                 self._v245_queue.put(('update',{'message':text,
                     'url':result['url'] if result['newer'] else None}))
             except Exception as ex:

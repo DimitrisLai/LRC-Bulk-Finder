@@ -36,7 +36,7 @@ from v298_candidate_workbench import (
     selected_alternative_paths, bulk_recycle_alternatives,
     bulk_promote as batch_promote)
 from runtime_paths import program_folder
-from worker_stop import kill_search_process
+from worker_stop import kill_search_process, StopContext
 from v243_health import ProviderHealth
 from v243_resume import last_run, mark_run
 from v243_aliases import approve_alias
@@ -45,7 +45,7 @@ from ui_locale import GuiLocale, read_language, save_language
 from ui_appearance import read_mode, save_mode, install_theme, refresh_native_widgets, PALETTES
 from ui_translations import UI_EL
 from v250_manager import start_session
-from v245_features import VERSION as APP_VERSION
+from v245_features import DISPLAY_VERSION as APP_VERSION
 from v245_gui import V245Mixin
 from v290_smart_gui import V290Mixin
 
@@ -66,6 +66,12 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
         self.stop_directory=None
         self.stop_path=None
         self.stop_requested=False
+        self._hardstop_pending=False
+        self._stop_cleanup_deferred=False
+        self._stop_kill_attempted=False
+        self._stopping_process=None
+        self._stop_context=None
+        self._stop_verification_failed=False
         self.g2g_setup_process=None
         self.g2g_setup_window=None
         self.active_profile=None
@@ -76,6 +82,9 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
         self.messages=queue.Queue()
         self.review_rows={}
         self.review_all_rows=[]
+        self._review_refresh_generation=0
+        self._review_snapshot_scope=None
+        self._review_open_pending=None
         self.review_sort_column="track"
         self.review_sort_descending=False
         self.review_bulk_running=False
@@ -382,7 +391,7 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
             return
         # Unlike a real search, this does not save a profile, open a creation
         # journal or install any lyrics. It only creates a CSV of aggregate data.
-        if self.process is not None and self.process.poll() is None:
+        if self._search_is_active_or_stopping():
             self._dialog("showwarning","Search running",
                          "Finish the current search before benchmarking providers.")
             return
@@ -494,7 +503,7 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
             "it is not permission to install lyrics automatically.")
 
     def _approve_alias(self):
-        if self.process is not None and self.process.poll() is None:
+        if self._search_is_active_or_stopping():
             self._dialog("showwarning","Search running","Finish the current search before editing aliases.")
             return
         kind=self._askstring("Approve Greek alias","Type artist or title:",parent=self)
@@ -514,7 +523,7 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
         except (OSError,ValueError) as error:self._dialog("showerror","Alias error",str(error))
 
     def _resume_previous(self):
-        if self.process is not None and self.process.poll() is None:
+        if self._search_is_active_or_stopping():
             self._dialog("showwarning","Search running","Stop the current search first.");return
         record=last_run()
         if not record or record["status"]=="finished":
@@ -766,7 +775,7 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
         header=ttk.Frame(self.review_tab)
         header.pack(fill="x",pady=(0,9))
         ttk.Label(header,text="Candidate Review Workbench",style="Header.TLabel").pack(side="left")
-        ttk.Button(header,text="Refresh candidates",command=self._refresh_review).pack(side="right")
+        ttk.Button(header,text="Refresh candidates",command=self._refresh_review_background).pack(side="right")
         ttk.Button(header,text="Approve Greek alias...",command=self._approve_alias).pack(side="right",padx=(0,8))
         ttk.Label(self.review_tab,
                   text="Batch promotion installs MARKED [00:00.00] candidate LRCs only. "
@@ -852,6 +861,9 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
             value="Ready. Deleted alternatives go to the Recycle Bin. Promotions remain UNVERIFIED.")
         ttk.Label(self.review_tab,textvariable=self.review_batch_status,
                   style="Hint.TLabel",wraplength=1040).pack(fill="x")
+        ttk.Button(self.review_tab,
+                   text="Compare candidates side by side (v3 Stage 1 — read-only)",
+                   command=self._open_candidate_stage1).pack(anchor="w",pady=(7,3))
 
     def _pack_key(self,label):
         for key,value in PROVIDER_PACK_LABELS.items():
@@ -926,7 +938,7 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
             self._dialog("showwarning","Benchmark running",
                          "Stop the provider benchmark before installing Greek AI.")
             return
-        if self.process is not None and self.process.poll() is None:
+        if self._search_is_active_or_stopping():
             self._dialog("showwarning","Search running","Finish the search before installing AI.")
             return
         if self.g2g_setup_process is not None and self.g2g_setup_process.poll() is None:
@@ -1039,7 +1051,7 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
             return
         path=program_folder()/script
         if sys.platform=="win32" and path.is_file() and not getattr(sys,"frozen",False):
-            if self.process is not None and self.process.poll() is None:
+            if self._search_is_active_or_stopping():
                 self._dialog("showwarning","Search running","Finish your music scan before changing the setup.")
                 return
             if not self._dialog("askyesno","Run setup",f"Open {script} in a separate terminal?\n\nRead the installer prompts before confirming downloads."):
@@ -1154,7 +1166,15 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
         except (OSError,ValueError) as error:
             self._dialog("showerror","Delete profile",str(error))
 
+    def _search_is_active_or_stopping(self):
+        return (self._hardstop_pending or self._stop_verification_failed or
+                self.process is not None)
+
     def _run_profile(self):
+        if self._hardstop_pending or self._stop_verification_failed:
+            self._dialog("showwarning","Search stopping",
+                         "Worker tree shutdown is still being verified; do not start another worker yet.")
+            return
         if self.review_bulk_running:
             self._dialog("showwarning","Candidate promotion running",
                          "Finish or stop the candidate batch before starting a search.")
@@ -1163,7 +1183,7 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
             self._dialog("showwarning","Greek AI setup in progress",
                          "Finish optional Greek AI setup before starting a search.")
             return
-        if self.process is not None and self.process.poll() is None:
+        if self._search_is_active_or_stopping():
             self._dialog("showwarning","Search running","Stop the current search before starting another.")
             return
         if self.benchmark_process is not None and self.benchmark_process.poll() is None:
@@ -1259,6 +1279,13 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
         self.provider_health=ProviderHealth(tuple(dict.fromkeys(PROVIDER_FULL+("BetterQQ","SimpMusic"))))
         self._refresh_health()
         self.stop_requested=False
+        self._hardstop_pending=False
+        self._stop_cleanup_deferred=False
+        self._stop_kill_attempted=False
+        self._stopping_process=None
+        self._stop_verification_failed=False
+        self._review_refresh_generation+=1
+        self._review_open_pending=None
         self.stop_button.configure(text="STOP SEARCH — keep app open")
         for value in self.counter_vars.values():value.set("0")
         self.notebook.select(self.run_tab)
@@ -1266,44 +1293,126 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
         self.phase.set("Starting "+self.name.get()+"...")
         self.progress_text.set("Waiting for first completed song; ETA appears after 3 timed samples.")
         self.bar["value"]=0
-        self.reader=threading.Thread(target=self._read_process,daemon=True)
+        self.reader=threading.Thread(target=self._read_process,args=(self.process,),daemon=True)
         self.reader.start()
 
-    def _read_process(self):
-        process=self.process
+    def _read_process(self,process=None):
+        process=process if process is not None else self.process
         try:
             for line in process.stdout:
-                self.messages.put(("line",line.rstrip("\r\n")))
-            self.messages.put(("ended",process.wait()))
+                self.messages.put(("line",(process,line.rstrip("\r\n"))))
+            self.messages.put(("ended",(process,process.wait())))
         except Exception as error:
-            self.messages.put(("error",str(error)))
+            self.messages.put(("error",(process,str(error))))
+
+    def _finish_search_worker(self,process,exit_code):
+        """Finalize exactly once, independent of inherited stdout pipe handles.
+
+        The old reader may stay blocked in `for line in process.stdout` after
+        the worker exits if a child inherited the same pipe. A late reader
+        message must never finish a *new* search.
+        """
+        if process is not self.process:
+            return
+        if self.active_profile and self.active_folder:
+            try:
+                mark_run(self.active_profile,self.active_folder,
+                         "stopped" if self.stop_requested or exit_code!=0 else "finished")
+            except OSError:
+                pass
+        if exit_code==0 and not self.stop_requested and self.active_folder and self.active_action in ("1","5"):
+            # Unchanged completed-search contribution behavior.
+            try:
+                report=export_contribution(self.active_folder)
+                if report:self._line("PROVIDER CONTRIBUTION REPORT: "+str(report))
+            except (OSError,ValueError) as error:
+                self._line("Contribution report unavailable: "+str(error))
+        self.phase.set(
+            "Stopped by user; completed checkpoints preserved"
+            if self.stop_requested else
+            "Search completed successfully" if exit_code==0 else
+            f"Worker stopped unexpectedly (exit {exit_code}); see log. "
+            "Completed tracks are retained; unfinished songs can be retried.")
+        self.stop_button.configure(state="disabled")
+        self.process=None
+        self._stop_kill_attempted=False
+        if self._hardstop_pending:
+            # Keep the stop marker while descendant termination is checked.
+            self._stopping_process=process
+            self.phase.set("Worker exited; verifying child-process shutdown...")
+            self._stop_cleanup_deferred=True
+        elif self._stop_verification_failed:
+            self.phase.set("STOP NOT VERIFIED — retry STOP before starting another search")
+            self.stop_button.configure(state="normal",text="RETRY STOP")
+        else:
+            self._cleanup_stop_marker()
+        if hasattr(self,'_manager_cleanup_selection'):
+            self._manager_cleanup_selection()
+        self._refresh_review_background()
+
+    def _refresh_review_background(self):
+        """Do not hang the Tk event loop scanning 5k+ paths after STOP."""
+        folder=self.folder.get()
+        recursive=self.boolvars["recursive"].get()
+        if self.review_bulk_running:return
+        self._review_refresh_generation+=1
+        generation=self._review_refresh_generation
+        if not folder:
+            self.review_all_rows=[]
+            self._review_snapshot_scope=(folder,recursive)
+            self._render_review()
+            return
+        self.review_batch_status.set("Loading candidate inventory...")
+        def scan():
+            try:
+                rows=list_review_candidates(folder,recursive)
+                self.messages.put(("review_refresh_ready",(generation,folder,recursive,rows,None)))
+            except (OSError,ValueError) as error:
+                self.messages.put(("review_refresh_ready",(generation,folder,recursive,[],str(error))))
+        threading.Thread(target=scan,daemon=True,name="review-refresh-after-stop").start()
 
     def _poll(self):
         try:
             for _ in range(200):
                 kind,data=self.messages.get_nowait()
-                if kind=="line":self._line(data)
+                if kind=="line":
+                    # Per-worker identities keep stale log output from earlier
+                    # readers out of a newly started search.
+                    if isinstance(data,tuple) and len(data)==2:
+                        source,line=data
+                        if source is self.process:self._line(line)
+                    else:
+                        self._line(data)  # legacy tests/queued diagnostics
                 elif kind=="ended":
-                    if self.active_profile and self.active_folder:
-                        try:mark_run(self.active_profile,self.active_folder, "stopped" if self.stop_requested or data!=0 else "finished")
-                        except OSError:pass
-                    if data==0 and not self.stop_requested and self.active_folder and self.active_action in ("1","5"):
-                        try:
-                            report=export_contribution(self.active_folder)
-                            if report:self._line("PROVIDER CONTRIBUTION REPORT: "+str(report))
-                        except (OSError,ValueError) as error:self._line("Contribution report unavailable: "+str(error))
-                    self.phase.set(
-                        "Stopped by user; completed checkpoints preserved"
-                        if self.stop_requested else
-                        "Search completed successfully"
-                        if data==0 else
-                        f"Worker stopped unexpectedly (exit {data}); see log. "
-                        "Completed tracks are retained; unfinished songs can be retried.")
-                    self.stop_button.configure(state="disabled")
-                    self.process=None
-                    self._cleanup_stop_marker()
-                    if hasattr(self,'_manager_cleanup_selection'):self._manager_cleanup_selection()
-                    self._refresh_review()
+                    if isinstance(data,tuple) and len(data)==2:
+                        process,code=data
+                        self._finish_search_worker(process,code)
+                    elif self.process is not None:
+                        self._finish_search_worker(self.process,data)
+                    else:
+                        # Preserve legacy worker-exit notification behavior
+                        # for callers that supply only an exit code.
+                        if data != 0:
+                            self.phase.set(
+                                f"Worker stopped unexpectedly (exit {data}); see log. "
+                                "Completed tracks are retained; unfinished songs can be retried.")
+                elif kind=="review_refresh_ready":
+                    generation,folder,recursive,rows,error=data
+                    if (generation==self._review_refresh_generation and self.process is None and not self.review_bulk_running and
+                        folder==self.folder.get() and recursive==self.boolvars["recursive"].get()):
+                        pending=self._review_open_pending==(folder,recursive)
+                        self._review_open_pending=None
+                        if error:
+                            self._line("Candidate refresh unavailable: "+error)
+                            self.review_batch_status.set("Candidate refresh unavailable: "+error)
+                        else:
+                            self.review_all_rows=rows
+                            self._review_snapshot_scope=(folder,recursive)
+                            self._render_review()
+                            self.review_batch_status.set("Candidate inventory ready")
+                            if pending:
+                                if rows:self._open_candidate_stage1()
+                                else:self._dialog("showinfo","Candidate Review","No candidates found in the selected folder.")
                 elif kind=="benchmark_line":
                     if data.startswith("BENCHMARK REPORT: "):
                         report_path=data.split("BENCHMARK REPORT: ",1)[1]
@@ -1373,22 +1482,64 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
                     self.g2g_status.set("Greek AI ready — checkbox enabled" if ready else
                                         "Greek AI setup incomplete — see installation log")
                 elif kind=="hardstop_result":
-                    success,detail=data
+                    process,success,detail=data
+                    if process is not self._stopping_process and process is not self.process:
+                        continue
+                    self._hardstop_pending=False
+                    self._stop_verification_failed=not success
+                    if process.poll() is not None:
+                        self._finish_search_worker(process,process.poll())
+                    if success:
+                        self._stop_cleanup_deferred=False
+                        self._cleanup_stop_marker()
+                        if self._stop_context is not None:
+                            self._stop_context.close()
+                        self._stop_context=None
+                        self._stopping_process=None
+                        self.phase.set("Stopped by user; observed worker tree verified stopped; completed checkpoints preserved")
+                        self.stop_button.configure(state="disabled",text="STOP SEARCH — keep app open")
                     if not success:
-                        alive=self.process is not None and self.process.poll() is None
-                        self.stop_requested=not alive
-                        self.stop_button.configure(state="normal" if alive else "disabled")
-                        self.phase.set("STOP NOT FULLY VERIFIED: "+detail)
+                        self._stopping_process=process
+                        self.stop_button.configure(state="normal",text="RETRY STOP")
+                        self.phase.set("STOP NOT VERIFIED: "+detail)
+                        self._line("STOP tree verification incomplete: "+detail)
                     else:
                         self._line("STOP: "+detail+" Completed checkpoints remain available.")
                 elif kind=="error":
-                    self._line("Control Center reader error: "+data)
+                    if isinstance(data,tuple):
+                        source,detail=data
+                        if source is self.process:self._line("Control Center reader error: "+detail)
+                    else:self._line("Control Center reader error: "+data)
         except queue.Empty:pass
+        # Independent stop completion: a child may have inherited stdout, so
+        # reader EOF is NOT required to finish a stopped search.
+        if (self.stop_requested or self._stop_kill_attempted) and self.process is not None:
+            done=self.process.poll()
+            if done is not None:
+                self._finish_search_worker(self.process,done)
         self.after(110,self._poll)
 
     def _line(self,line):
+        self._append_log_line(line)
+        # Queued output from the same dying worker must not replace the
+        # STOP/verifying/error status with a fresh "Searching" progress line.
+        if (self.stop_requested and (self._hardstop_pending or self._stop_verification_failed or self.process is not None)
+                and not line.startswith("STAGE COUNTERS:")):
+            return
         if line.startswith("PREFLIGHT DISCOVERY:"):
             self.phase.set("Preflight: scanning filenames and existing lyrics")
+            self.progress_text.set(line)
+        elif line.startswith("PREFLIGHT ENUMERATION:"):
+            self.phase.set("Preflight: enumerating audio files")
+            self.progress_text.set(line)
+        elif line.startswith("PREFLIGHT HISTORY:"):
+            self.phase.set("Preflight: loading search history")
+            self.progress_text.set(line)
+        elif line.startswith(("PREFLIGHT MUSICBRAINZ CACHE:","PREFLIGHT PROVIDER HISTORY:","PREFLIGHT CHECKPOINT:")):
+            self.phase.set("Preflight: loading local metadata caches")
+            self.progress_text.set(line)
+        elif line.startswith("STARTUP COMPLETE:"):
+            self.phase.set("Preflight complete — preparing search")
             self.progress_text.set(line)
         elif line.startswith("PREFLIGHT METADATA:"):
             self.phase.set("Preflight: reading selected music metadata")
@@ -1407,13 +1558,6 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
                 ("found",found),("candidate",candidate),("not_found",not_found),
                 ("total_found",total_found),("total_candidate",total_candidate),("skipped",skipped or "0")):
                 self.counter_vars[key].set(number)
-        self.log.configure(state="normal")
-        self.log.insert("end",line+"\n")
-        # Bound memory for multi-day searches.
-        if int(self.log.index("end-1c").split(".")[0])>6000:
-            self.log.delete("1.0","2000.0")
-        self.log.see("end")
-        self.log.configure(state="disabled")
         match=re.search(r"PROGRESS ROUND (\w+): (\d+)/(\d+) \(([\d.]+)%\) \| elapsed (.*?) \| THIS ROUND ETA: (.*?)(?: \||$)",line)
         if match:
             stage,done,total,pct,elapsed,eta=match.groups()
@@ -1425,9 +1569,20 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
             self.bar["value"]=0
             self.progress_text.set("New round: ETA starts after 3 completed uncached songs")
 
+    def _append_log_line(self,line):
+        self.log.configure(state="normal")
+        self.log.insert("end",line+"\n")
+        if int(self.log.index("end-1c").split(".")[0])>6000:
+            self.log.delete("1.0","2000.0")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
     def _stop(self):
-        process=self.process
-        if process is None or process.poll() is not None or self.stop_requested:
+        retry=self._stop_verification_failed
+        process=self._stopping_process if retry else self.process
+        if process is None or self._hardstop_pending:
+            return
+        if not retry and self.stop_requested:
             return
         if not self._dialog("askyesno",
                 "Stop search now?",
@@ -1437,6 +1592,11 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
                 "might not have been written. Restarting can retry that song."):
             return
         self.stop_requested=True
+        self._hardstop_pending=True
+        self._stop_cleanup_deferred=False
+        self._stop_kill_attempted=True
+        self._stopping_process=process
+        if self._stop_context is None:self._stop_context=StopContext()
         self.stop_button.configure(state="disabled",text="Stopping worker...")
         self.phase.set("Stopping search worker — app remains open...")
         self.progress_text.set("Previously saved checkpoints remain; unfinished song may be retried.")
@@ -1444,7 +1604,18 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
                          args=(process,),daemon=True).start()
 
     def _hard_stop_worker(self,process):
-        self.messages.put(("hardstop_result",kill_search_process(process)))
+        # Snapshot first, then request cancellation. A fast cooperative exit
+        # must not erase the tree before it can be observed. No Tk calls here.
+        marker=self.stop_path
+        def request_stop():
+            if marker:
+                try:marker.write_text("STOP",encoding="ascii")
+                except OSError:pass
+        try:
+            result=kill_search_process(process,context=self._stop_context,request_stop=request_stop)
+        except Exception as error:
+            result=False,f"{type(error).__name__}: {error}"
+        self.messages.put(("hardstop_result",(process,*result)))
 
     def _cleanup_stop_marker(self):
         directory=self.stop_directory
@@ -1459,6 +1630,31 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
         self.log.delete("1.0","end")
         self.log.configure(state="disabled")
 
+    def _open_candidate_stage1(self):
+        """Review candidate groups in a separate read-only window."""
+        if self.review_bulk_running:
+            self._dialog("showwarning","Candidate Review","Finish or stop the current batch first.")
+            return
+        scope = (self.folder.get(), self.boolvars["recursive"].get())
+        existing = getattr(self, "_candidate_compare_window", None)
+        if existing is not None and existing.winfo_exists():
+            if existing.review_scope == scope:
+                existing.lift()
+                existing.focus_set()
+                return
+            existing.destroy()
+            self._candidate_compare_window = None
+        if not scope[0]:
+            self._dialog("showinfo","Candidate Review","Choose an audio folder first.")
+            return
+        if not self.review_all_rows or self._review_snapshot_scope != scope:
+            self._review_open_pending=scope
+            self._refresh_review_background()
+            return
+        from v300_candidate_compare_gui import CandidateCompareWindow
+        self._candidate_compare_window = CandidateCompareWindow(self, list(self.review_all_rows))
+        self._candidate_compare_window.review_scope = scope
+
     def _review_filter_key(self):
         value=self.review_filter.get()
         from ui_translations import UI_EL
@@ -1469,10 +1665,13 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
         if self.review_bulk_running:
             return
         folder=self.folder.get()
+        self._review_refresh_generation+=1
+        recursive=self.boolvars["recursive"].get()
+        self._review_snapshot_scope=(folder,recursive)
         self.review_all_rows=[]
         self.review_rows={}
         if folder and Path(folder).is_dir():
-            try:self.review_all_rows=list_review_candidates(folder,self.boolvars["recursive"].get())
+            try:self.review_all_rows=list_review_candidates(folder,recursive)
             except (OSError,ValueError) as error:
                 self._dialog("showerror","Candidate scan",str(error))
         self._render_review()
@@ -1580,7 +1779,7 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
 
     def _promote_review_items(self,items,scope):
         if self.review_bulk_running:return
-        if self.process is not None and self.process.poll() is None:
+        if self._search_is_active_or_stopping():
             self._dialog("showwarning","Search running",
                          "Finish the search before promoting candidates.");return
         if self.benchmark_process is not None and self.benchmark_process.poll() is None:
@@ -1641,7 +1840,7 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
 
     def _recycle_selected_alternatives(self):
         if self.review_bulk_running:return
-        if self.process is not None and self.process.poll() is None:
+        if self._search_is_active_or_stopping():
             self._dialog("showwarning","Search running",
                          "Finish the music search before deleting alternatives.");return
         if self.benchmark_process is not None and self.benchmark_process.poll() is None:
@@ -1809,7 +2008,7 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
         return stamp(value)
 
     def _sync_save(self):
-        if self.process is not None and self.process.poll() is None:
+        if self._search_is_active_or_stopping():
             self._dialog("showwarning","Search running","Finish your search before writing candidate files.")
             return
         if not self.sync_lines or len(self.sync_times)!=len(self.sync_lines):
@@ -1834,6 +2033,10 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
             self._dialog("showerror","Cannot save candidate",str(error))
 
     def _close(self):
+        if self._hardstop_pending or self._stop_verification_failed:
+            self._dialog("showwarning","Search stopping",
+                         "Worker tree shutdown is not verified. Retry STOP before closing the Control Center.")
+            return
         if self.review_bulk_running:
             self._dialog("showwarning","Candidate promotion running",
                          "Stop the candidate batch before closing the Control Center.")
@@ -1846,7 +2049,7 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
             self._dialog("showwarning","Provider benchmark running",
                          "Stop the benchmark before closing the Control Center.")
             return
-        if self.process is not None and self.process.poll() is None:
+        if self._search_is_active_or_stopping():
             self._dialog("showwarning","Search running",
                 "Stop the current search before closing the Control Center.")
             return
@@ -1861,4 +2064,11 @@ def main():
 
 
 if __name__=="__main__":
-    main()
+    if len(sys.argv)==3 and sys.argv[1]=="--qa-startup-smoke":
+        from QA_V300_FROZEN_STARTUP import smoke_entry
+        sys.exit(smoke_entry(sys.argv[2],ControlCenter))
+    elif len(sys.argv)==3 and sys.argv[1]=="--qa-stop-smoke":
+        from QA_V300_FROZEN_STOP import smoke_entry
+        sys.exit(smoke_entry(sys.argv[2],ControlCenter))
+    else:
+        main()

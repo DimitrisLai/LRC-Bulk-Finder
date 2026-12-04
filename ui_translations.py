@@ -1243,3 +1243,21 @@ _REVIEW_RECYCLE_EL={
 }
 for _en,_el in _REVIEW_RECYCLE_EL.items():
     UI_EL.setdefault(_en,_el)
+
+UI_EL.update({
+    "Loading candidate inventory...":"Φόρτωση λίστας υποψήφιων αρχείων...",
+    "Candidate inventory ready":"Η λίστα υποψήφιων αρχείων είναι έτοιμη",
+    "Alpha 5 — Startup and STOP test":"Alpha 5 — δοκιμή εκκίνησης και διακοπής",
+    "Alpha 6 — Candidate Review":"Alpha 6 — Έλεγχος υποψήφιων στίχων",
+    "Preflight: enumerating audio files":"Προέλεγχος: καταγραφή αρχείων ήχου",
+    "Preflight: loading search history":"Προέλεγχος: φόρτωση ιστορικού αναζήτησης",
+    "Preflight: loading local metadata caches":"Προέλεγχος: φόρτωση τοπικών δεδομένων",
+    "Blocked / HTTP 503 circuit open":"Αποκλεισμός / ενεργοποιήθηκε η προστασία HTTP 503",
+    "Online stalled / disabled":"Η σύνδεση κόλλησε / απενεργοποιήθηκε",
+    "Online budget exhausted / disabled":"Εξαντλήθηκε το χρονικό όριο σύνδεσης / απενεργοποιήθηκε",
+    "Alpha 4 — STOP reliability test":"Alpha 4 — δοκιμή αξιόπιστης διακοπής",
+    "Worker exited; verifying child-process shutdown...":"Ο worker τερματίστηκε· ελέγχεται ο τερματισμός των θυγατρικών διεργασιών...",
+    "STOP NOT VERIFIED — retry STOP before starting another search":"Η ΔΙΑΚΟΠΗ ΔΕΝ ΕΠΑΛΗΘΕΥΤΗΚΕ — δοκιμάστε ξανά πριν από νέα αναζήτηση",
+    "Stopped by user; observed worker tree verified stopped; completed checkpoints preserved":"Διακόπηκε από τον χρήστη· επαληθεύτηκε ο τερματισμός των παρατηρημένων διεργασιών· διατηρήθηκαν τα ολοκληρωμένα σημεία ελέγχου",
+    "Worker tree shutdown is not verified. Retry STOP before closing the Control Center.":"Ο τερματισμός των διεργασιών δεν έχει επαληθευτεί. Δοκιμάστε ξανά τη διακοπή πριν κλείσετε το Control Center.",
+})

@@ -11,6 +11,7 @@ from search_checkpoint import SearchCheckpoint, checkpoint_signature
 from search_performance import MusicBrainzDiskCache, ProviderPerformance, choose_provider_order
 from progress_eta import RoundProgress
 from stop_control import check_stop, interruptible_sleep, stop_requested
+from startup_io import read_jsonl_snapshot, StartupBudgetExceeded, CACHE_SECONDS
 from stage_counters import StageCounters
 from v243_provider_lab import provider_simpmusic
 from v296_provider_tiers import (LEGACY as PACK_LEGACY, PACKS as SOURCE_PACKS,
@@ -19,7 +20,9 @@ from v297_provider_intelligence import validate_exclusions
 from v243_contribution import export_contribution
 from runtime_paths import program_folder
 from v250_manager import record_created_file, filter_selected_tracks
+from v260_studio import TIMED, TIMESTAMP, decode_lyric_bytes
 from incremental_library import AUDIO_EXTENSIONS, safe_audio_files, IncrementalLibrary
+import errno
 import hashlib
 import sqlite3
 import shutil
@@ -29,6 +32,7 @@ import asyncio
 import threading
 import difflib
 import json
+import math
 import socket
 import re
 import sys
@@ -41,6 +45,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 from g2g_integration import G2GManager, GREEK as G2G_GREEK, english_skip as g2g_english_skip
 
 try:
@@ -65,6 +70,11 @@ if os.environ.get('LRC_EXPERIMENTAL_SIMPMUSIC') == '1':
 BASE_GAP = {'LRCLIB': 2.4, 'SyncLRC': 2.2, 'Unison': 1.5, 'BetterKuGou': 1.8, 'BetterTTML': 1.8, 'YouLyTTML': 2.5, 'LrcAPI': 1.5, 'LiriQo': 1.5,
             'NetEase': 1.5, 'Musixmatch': 1.5, 'Megalobiz': 1.5, 'Tencent': 2.0, 'BetterQQ': 2.2, 'MusicBrainz': 1.2, 'SimpMusic': 2.5}
 NETWORK_TIMEOUT = 10
+HTTP_REQUEST_BUDGET_SECONDS = 15.0
+# Strict LRCLIB wall-clock budget PER SONG, including both keyword searches,
+# optional /api/get fallback, socket reads, and the normal inter-request gap.
+LRCLIB_SONG_BUDGET_SECONDS = 30.0
+LRCLIB_ACTIVE_DEADLINE = None
 OPTIONAL_TENCENT_AVAILABLE = False
 try:
     import syncedlyrics_aio
@@ -158,26 +168,26 @@ def search_history_key(provider,title,artist,album,duration):
     return hashlib.sha256(data.encode('utf-8')).hexdigest()
 
 
-def load_search_history(path):
+def load_search_history(path,*,timeout_seconds=CACHE_SECONDS,progress=None):
     global HISTORY_PATH,HISTORY_CACHE
     HISTORY_PATH=path
     HISTORY_CACHE.clear()
-    if not path.is_file():return
-    cutoff=time.time()-HISTORY_DAYS*86400
+    now=time.time()
+    cutoff=now-HISTORY_DAYS*86400
+    def consume(cache,row):
+        key=str(row['key'])
+        stamp=float(row.get('at',0))
+        if row.get('state')=='NO_MATCH' and math.isfinite(stamp) and cutoff<=stamp<=now:
+            cache[key]=stamp
+        else:
+            cache.pop(key,None)
     try:
-        with path.open(encoding='utf-8') as source:
-            for line in source:
-                try:
-                    row=json.loads(line)
-                    key=str(row['key'])
-                    if row.get('state')=='NO_MATCH' and float(row.get('at',0))>=cutoff:
-                        HISTORY_CACHE[key]=float(row['at'])
-                    else:
-                        # Later REVIEW_AVAILABLE / other statuses invalidate an
-                        # earlier no-match event for the same exact query.
-                        HISTORY_CACHE.pop(key,None)
-                except (ValueError,KeyError,TypeError):continue
-    except OSError as ex:print('Search history could not be read:',ex)
+        snapshot=read_jsonl_snapshot(path,dict,consume,label='PREFLIGHT HISTORY',
+            seconds=timeout_seconds,progress=progress)
+        HISTORY_CACHE.update(snapshot)
+    except (OSError,StartupBudgetExceeded) as ex:
+        print('PREFLIGHT HISTORY: cache unavailable for this run; original history preserved; '
+              'providers will be checked normally. '+str(ex),flush=True)
 
 
 def store_search_event(key,state):
@@ -612,6 +622,7 @@ def musicbrainz_variant(title,artist,duration):
             MB_CACHE[key]=cached
             return cached
     try:
+        print('    MusicBrainz metadata: optional lookup starting (bounded request)...',flush=True)
         query='"'+title.replace('"','')+'" '+artist.replace('"','')
         data=direct_json('MusicBrainz','https://musicbrainz.org/ws/2/recording',
             {'query':query,'fmt':'json','limit':10})
@@ -644,7 +655,7 @@ def musicbrainz_variant(title,artist,duration):
             MB_DISK_CACHE.save(title,artist,duration,GREEK_MODE,MB_CACHE[key])
     except ProviderFailure as ex:
         # Optional metadata lookup never stops a lyrics search.
-        if any(code in str(ex) for code in ('HTTP 503','HTTP 429','HTTP 502','HTTP 500')):
+        if ex.stall or ex.timeout or is_access_denied(ex) or any(code in str(ex) for code in ('HTTP 503','HTTP 429','HTTP 502','HTTP 500')):
             MB_DISABLED_REASON=str(ex)
             print(f'    MusicBrainz unavailable ({ex}); disabling optional lookups for this run.')
         else:
@@ -926,11 +937,15 @@ def start_incremental_index(folder,paths):
 
 
 class ProviderFailure(Exception):
-    def __init__(self, message, *, rate_limit=False, retry_after=None, timeout=False):
+    def __init__(self, message, *, rate_limit=False, retry_after=None, timeout=False, stall=False, budget=False):
         super().__init__(message)
         self.rate_limit=rate_limit
         self.retry_after=retry_after
         self.timeout=timeout or rate_limit
+        # A hard wall-clock stall is a provider-wide circuit break, not a
+        # retryable per-song socket timeout. The affected song stays incomplete.
+        self.stall=stall
+        self.budget=budget
 
 
 def wait_for(provider):
@@ -939,8 +954,65 @@ def wait_for(provider):
     # LRCLIB documents a gap *between* sequential requests. The older
     # start-to-start delay could send two long requests back-to-back.
     if provider=='LRCLIB':until=max(until,LRCLIB_LAST_FINISHED+0.5)
+    deadline=LRCLIB_ACTIVE_DEADLINE if provider=='LRCLIB' else None
+    if deadline is not None and until>=deadline:
+        # Respect the required gap by sending nothing, rather than sleeping
+        # outside the advertised online budget or bypassing the rate limit.
+        raise ProviderFailure('LRCLIB online budget cannot accommodate the required request gap; request not sent',budget=True)
     if until>time.monotonic():interruptible_sleep(until-time.monotonic())
+    if deadline is not None and time.monotonic()>=deadline:
+        raise ProviderFailure('LRCLIB online budget exhausted during request pacing; request not sent',budget=True)
     next_available[provider]=time.monotonic()+gap
+
+
+def bounded_lrclib_http(req, deadline):
+    return bounded_provider_http(req,deadline,'LRCLIB',LRCLIB_SONG_BUDGET_SECONDS)
+
+
+def bounded_provider_http(req, deadline, provider, budget_seconds):
+    """Hard end-to-end LRCLIB deadline across socket setup and response body.
+
+    urllib timeout=10 is a per-socket-operation limit, not a wall-clock limit.
+    A single stalled/trickling response previously delayed the first track for
+    minutes. The daemon does *network I/O only*: it never touches candidates,
+    diagnostics, global provider state, media or UI. At most one can outlive
+    the deadline, because search_song immediately opens the LRCLIB circuit.
+    """
+    finished=threading.Event()
+    outcome={}
+    check_stop()
+    remaining=deadline-time.monotonic()
+    if remaining<=0:
+        raise ProviderFailure(f'{provider} exceeded wall-clock request budget',
+                              stall=True)
+    def request_on_daemon():
+        try:
+            with urllib.request.urlopen(req,timeout=NETWORK_TIMEOUT) as response:
+                code=getattr(response,'status',None)
+                if code is None:
+                    code=response.getcode() if hasattr(response,'getcode') else None
+                outcome['value']=(code,response.read(2_000_000))
+        except Exception as exc:
+            if isinstance(exc,urllib.error.HTTPError):
+                try:exc.close()
+                except (OSError,ValueError):pass
+            outcome['error']=exc
+        finally:
+            finished.set()
+    threading.Thread(target=request_on_daemon,daemon=True,
+                     name=provider.casefold()+'-bounded-http').start()
+    while not finished.wait(min(0.25,max(0.0,deadline-time.monotonic()))):
+        check_stop()
+        if time.monotonic()>=deadline:
+            raise ProviderFailure(
+                f'{provider} exceeded {budget_seconds:g}s wall-clock network budget',
+                stall=True)
+    check_stop()
+    if time.monotonic()>=deadline:
+        raise ProviderFailure(f'{provider} response completed after its wall-clock deadline',stall=True)
+    if 'error' in outcome:
+        raise outcome['error']
+    return outcome['value']
 
 
 def direct_get(provider,url,params):
@@ -949,10 +1021,10 @@ def direct_get(provider,url,params):
     Never expose the full URL with query parameters in diagnostic reports.
     """
     global LRCLIB_LAST_FINISHED
-    wait_for(provider)
     full=url+'?'+urllib.parse.urlencode(params)
     started=time.monotonic()
     try:
+        wait_for(provider)
         request_headers=dict(HEADERS)
         if provider=='MusicBrainz':
             # MusicBrainz requires a project-identifying User-Agent.
@@ -961,13 +1033,19 @@ def direct_get(provider,url,params):
             request_headers['User-Agent']=LRCLIB_USER_AGENT
             request_headers['Lrclib-Client']=LRCLIB_USER_AGENT
         req=urllib.request.Request(full,headers=request_headers)
-        with urllib.request.urlopen(req,timeout=NETWORK_TIMEOUT) as response:
-            code=getattr(response,'status',None)
-            if code is None:
-                code=response.getcode() if hasattr(response,'getcode') else None
-            payload=response.read(2_000_000)
-            add_http_event(provider,url,str(code) if code is not None else 'HTTP_2XX_UNSPECIFIED',started)
-            return payload.decode('utf-8-sig','replace')
+        if provider=='LRCLIB':
+            deadline=(LRCLIB_ACTIVE_DEADLINE if LRCLIB_ACTIVE_DEADLINE is not None
+                      else time.monotonic()+LRCLIB_SONG_BUDGET_SECONDS)
+            code,payload=bounded_lrclib_http(req,deadline)
+        else:
+            code,payload=bounded_provider_http(req,time.monotonic()+HTTP_REQUEST_BUDGET_SECONDS,
+                                             provider,HTTP_REQUEST_BUDGET_SECONDS)
+        add_http_event(provider,url,str(code) if code is not None else 'HTTP_2XX_UNSPECIFIED',started)
+        return payload.decode('utf-8-sig','replace')
+    except ProviderFailure as ex:
+        # Keep the hard deadline distinct from ordinary retryable socket timeouts.
+        add_http_event(provider,url,'REQUEST_BUDGET' if ex.budget else 'NETWORK_STALL',started,str(ex)[:120])
+        raise
     except urllib.error.HTTPError as ex:
         ra=ex.headers.get('Retry-After') if ex.headers else None
         detail=''
@@ -1012,21 +1090,26 @@ def lrc_lines(text):
     preserved for human review. Original lyrics are never modified on disk.
     """
     if not isinstance(text,str) or len(text)>2_000_000:return []
+    text = text.lstrip('\ufeff')
     match=re.search(r'^\s*\[offset:\s*([+-]?\d+)\s*\]\s*$',text,re.I|re.M)
     offset_ms=int(match.group(1)) if match else 0
     if abs(offset_ms)>120000:return []
     result=[];seen=set()
     for line in text.splitlines():
-        m=re.match(r'^\s*\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.*)$',line)
-        if not m or int(m.group(2))>=60:continue
-        fraction=(m.group(3) or '')
-        stamp=int(m.group(1))*60+int(m.group(2))+(int(fraction)/(10**len(fraction)) if fraction else 0)+offset_ms/1000
-        if not 0<=stamp<=36000:continue
-        content=re.sub(r'<\d{1,3}:\d{2}(?:\.\d+)?>','',m.group(4))
+        row = TIMED.fullmatch(line.lstrip())
+        if row is None:continue
+        content=re.sub(r'<\d{1,3}:\d{2}(?:\.\d+)?>','',row.group(2))
         content=re.sub(r'\{agent:[^}]*\}','',content).strip()
-        key=(round(stamp*100),content)
-        if key not in seen:
-            seen.add(key);result.append((stamp,content))
+        for match in TIMESTAMP.finditer(row.group(1)):
+            minutes, seconds, fraction = match.groups()
+            if int(seconds) >= 60:continue
+            millis = (60 * int(minutes) + int(seconds)) * 1000 + int((fraction or "").ljust(3, "0"))
+            stamp = (millis + offset_ms) / 1000
+            if not 0 <= stamp <= 36000:continue
+            key = (round(stamp * 100), content)
+            if key not in seen:
+                seen.add(key)
+                result.append((stamp, content))
     return sorted(result,key=lambda item:item[0])
 
 
@@ -1171,8 +1254,7 @@ def export_review_candidates(track,rnd,review,review_folder=None):
                     position+=1
                     continue
                 try:
-                    with target.open('x',encoding='utf-8',newline='\n') as out:
-                        out.write(body)
+                    _write_exclusive_lrc(target, body.encode('utf-8'))
                     saved_path=str(target)
                     body_to_path[body]=saved_path
                     try:record_created_file(target)
@@ -1193,7 +1275,7 @@ def export_review_candidates(track,rnd,review,review_folder=None):
 
 def _numbered_promotion_candidates(candidate, stem):
     """List canonical numbered alternatives only; never touch unrelated files."""
-    pattern=re.compile(re.escape(stem)+r'\.candidate\.([2-9]\d*)\.lrc$',re.I)
+    pattern=re.compile(re.escape(stem)+r'\.candidate\.((?:[2-9]|[1-9]\d+))\.lrc$',re.I)
     alternatives=[]
     for path in candidate.parent.iterdir():
         if not path.is_file():continue
@@ -1203,21 +1285,39 @@ def _numbered_promotion_candidates(candidate, stem):
     return sorted(alternatives,key=lambda item:item[0])
 
 
-def _write_exclusive_lrc(target, payload):
-    """Write a complete file without overwriting. Remove only our partial write."""
-    import os
-    created=False
+def _write_new_bytes(target, payload):
+    stream = target.open('xb')
     try:
-        with target.open('xb') as output:
-            created=True
-            output.write(payload)
-            output.flush()
-            os.fsync(output.fileno())
-    except OSError:
-        if created:
-            try:target.unlink()
-            except OSError:pass
+        with stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        target.unlink(missing_ok=True)
         raise
+
+
+def _write_exclusive_lrc(target, payload):
+    """Publish completed lyrics without replacing any existing destination."""
+    staged = target.parent / ('.lrc-' + uuid4().hex + '.tmp')
+    _write_new_bytes(staged, payload)
+    try:
+        if os.name == 'nt':
+            # Windows rename fails if another writer already created the target.
+            staged.rename(target)
+        else:
+            try:
+                os.link(staged, target)
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+                    raise
+                # Some removable POSIX volumes do not support hard links.
+                _write_new_bytes(target, payload)
+    finally:
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError as error:
+            print(f'Warning: could not remove temporary lyric file {staged.name}: {error}', flush=True)
 
 
 def _shift_promotion_alternatives(candidate, stem, alternatives):
@@ -1269,7 +1369,7 @@ def promote_candidate_file(candidate):
     if target.exists():return 'SKIPPED','existing .lrc preserved (never overwrite)'
     try:
         raw=candidate.read_bytes()
-        lyrics=raw.decode('utf-8-sig')
+        lyrics=decode_lyric_bytes(raw)
     except (OSError,UnicodeError) as ex:
         return 'ERROR',f'cannot read candidate: {ex}'
     if not plausible_lrc(lyrics,0):
@@ -1536,6 +1636,7 @@ def provider_lrclib(title,artist,album,duration,review):
     Old implementation could issue 4+ calls/song and trigger 429 immediately.
     A Greek spelling alternative counts as search inside the FIRST round.
     """
+    global LRCLIB_ACTIVE_DEADLINE
     if LOCAL_LRCLIB is not None and not STAGED_ONLINE_MODE:
         local_hit=local_lrclib_search(title,artist,duration,review)
         if local_hit:
@@ -1544,6 +1645,17 @@ def provider_lrclib(title,artist,album,duration,review):
         if not LRCLIB_ONLINE_FALLBACK:
             print('      LRCLIB: offline snapshot checked; online fallback disabled for this catch-up run.',flush=True)
             return None
+    # Local SQLite work is independent of the ONLINE transport deadline.
+    # All following keyword requests and the optional exact fallback share it.
+    previous_deadline=LRCLIB_ACTIVE_DEADLINE
+    LRCLIB_ACTIVE_DEADLINE=time.monotonic()+LRCLIB_SONG_BUDGET_SECONDS
+    try:
+        return _provider_lrclib_online(title,artist,album,duration,review)
+    finally:
+        LRCLIB_ACTIVE_DEADLINE=previous_deadline
+
+
+def _provider_lrclib_online(title,artist,album,duration,review):
     candidates=[]
     seen=set()
     for qt,qa in query_variants(title,artist)[:2]:
@@ -1688,10 +1800,14 @@ def bounded_blocking_search(provider, callback, seconds=13):
         try:result['value']=callback()
         except BaseException as ex:result['error']=ex
     worker=threading.Thread(target=run,daemon=True)
-    worker.start();worker.join(seconds)
+    worker.start()
+    deadline=time.monotonic()+seconds
+    while worker.is_alive() and time.monotonic()<deadline:
+        check_stop()
+        worker.join(min(.1,max(0.0,deadline-time.monotonic())))
     if worker.is_alive():
         blocked[provider]=f'client-side {seconds}s timeout; skip for rest of run'
-        raise ProviderFailure(f'client-side timeout after {seconds}s',timeout=True)
+        raise ProviderFailure(f'client-side deadline after {seconds}s; source disabled for this run',stall=True)
     if 'error' in result:
         raise result['error']
     return result.get('value')
@@ -1730,7 +1846,7 @@ def search_song(title,artist,album,duration,review,*,only_providers=None,retry_t
     its provider has been disabled for the rest of the run. HTTP 5xx,
     invalid responses and other errors NEVER trigger another round.
     """
-    global ACTIVE_HTTP_TRACE
+    global ACTIVE_HTTP_TRACE, LRCLIB_ACTIVE_DEADLINE
     calls=[];completed=0;failures=0;real_timeouts=0
     if timings is None:timings=[]
     if request_traces is None:request_traces=[]
@@ -1818,6 +1934,8 @@ def search_song(title,artist,album,duration,review,*,only_providers=None,retry_t
                 continue
         print(f'    {source}...',flush=True)
         started=time.monotonic()
+        if source=='LRCLIB':
+            LRCLIB_ACTIVE_DEADLINE=started+LRCLIB_SONG_BUDGET_SECONDS
         trace=[]
         request_traces.append(trace)
         ACTIVE_HTTP_TRACE=trace
@@ -1855,6 +1973,7 @@ def search_song(title,artist,album,duration,review,*,only_providers=None,retry_t
                 if history_key:store_search_event(history_key,'VERIFIED_MATCH')
                 timings.append((source,time.monotonic()-started))
                 ACTIVE_HTTP_TRACE=None
+                if source=='LRCLIB':LRCLIB_ACTIVE_DEADLINE=None
                 return hit,'SAVED',f'{source}: {hit.note}',calls
             if history_key:
                 store_search_event(history_key,'REVIEW_AVAILABLE' if had_review else 'NO_MATCH')
@@ -1867,7 +1986,18 @@ def search_song(title,artist,album,duration,review,*,only_providers=None,retry_t
                 blocked[source]='429 for this run; cooldown recorded'+(f' (Retry-After {ex.retry_after})' if ex.retry_after else '')
                 print_provider_state(source,'HTTP_429_DISABLED',time.monotonic()-started,trace,str(ex)+'; cooldown persisted')
             else:
-                if source=='LRCLIB' and str(ex).startswith('HTTP 503:'):
+                if source=='LRCLIB' and (ex.stall or ex.budget):
+                    # One hard stall means the transport may remain blocked in
+                    # one daemon. Never spawn another one during this run.
+                    blocked[source]=('online request budget exhausted; '
+                                     'online disabled for this run; catch-up needed')
+                    print_provider_state(source,'BUDGET_EXHAUSTED_DISABLED' if ex.budget else 'UNRESPONSIVE_DISABLED',
+                        time.monotonic()-started,trace,
+                        str(ex)+'; no more online LRCLIB requests this run')
+                elif ex.stall:
+                    blocked[source]='wall-clock network deadline exceeded; source disabled for this run; incomplete coverage retained'
+                    print_provider_state(source,'UNRESPONSIVE_DISABLED',time.monotonic()-started,trace,str(ex))
+                elif source=='LRCLIB' and str(ex).startswith('HTTP 503:'):
                     LRCLIB_503_STREAK+=1
                     # Honor a server-specified Retry-After (+5s safety floor);
                     # otherwise exponential 60s/120s/... capped at 10m.
@@ -1878,8 +2008,12 @@ def search_song(title,artist,album,duration,review,*,only_providers=None,retry_t
                                          'overload responses; unanswered songs remain queued for a later run')
                         print('      LRCLIB: CIRCUIT OPEN — stopping online requests for this run; '
                               'do not hammer an overloaded server.',flush=True)
-                    print_provider_state(source,'TEMPORARY_HTTP_503',time.monotonic()-started,trace,
-                        f'{ex}; LRCLIB remains enabled, next probe after ~{int(recovery)}s')
+                    if source in blocked:
+                        print_provider_state(source,'HTTP_503_DISABLED',time.monotonic()-started,trace,
+                            f'{ex}; online circuit open for this run; unanswered songs remain queued')
+                    else:
+                        print_provider_state(source,'TEMPORARY_HTTP_503',time.monotonic()-started,trace,
+                            f'{ex}; LRCLIB remains enabled, next probe after ~{int(recovery)}s')
                 else:
                     if is_access_denied(ex):
                         # Authentication/access failures cannot be repaired by
@@ -1914,6 +2048,7 @@ def search_song(title,artist,album,duration,review,*,only_providers=None,retry_t
             print_provider_state(source,'UNEXPECTED_ERROR',time.monotonic()-started,trace,reason)
         timings.append((source,time.monotonic()-started))
         ACTIVE_HTTP_TRACE=None
+        if source=='LRCLIB':LRCLIB_ACTIVE_DEADLINE=None
     if retry_targets:
         # Retry ONLY timed-out sources on THIS song; never successful NO_MATCH
         # providers and never the other tracks in the folder.
@@ -1952,8 +2087,7 @@ def save_hit(track,hit):
     target=track.with_suffix('.lrc')
     clean=sanitize_lrc(hit.lyrics)
     if not plausible_lrc(clean,0):raise ValueError('Malformed LRC after sanitization')
-    with target.open('x',encoding='utf-8',newline='\n') as output:
-        output.write(clean)
+    _write_exclusive_lrc(target, clean.encode('utf-8'))
     try:record_created_file(target)
     except (OSError,ValueError) as ex:print('      WARNING: LRC not added to undo journal:',ex,flush=True)
 
@@ -1996,8 +2130,7 @@ def write_lrclib_catchup_queue(folder, missing, provider_outcomes):
                                 'LRCLIB=SAVED', 'LRCLIB=CACHED_NO_MATCH')):
                 completed.add(path)
             elif item.startswith(('LRCLIB=SKIPPED', 'LRCLIB=UNAVAILABLE',
-                                  'LRCLIB=ERROR (HTTP 503',
-                                  'LRCLIB=ERROR (HTTP 429')):
+                                  'LRCLIB=ERROR (')):
                 queue.setdefault(path, item.split('=',1)[1])
     output=lrclib_catchup_queue_path(folder)
     # Preserve earlier missed coverage if a later run searches only a subset.
@@ -2234,6 +2367,7 @@ def run_offline_lrclib_folder(folder):
                     break
                 print(f'[{i}/{len(eligible)}] {track.name}',flush=True)
                 start=time.monotonic(); review=CandidateReview();outcome='NOT_FOUND';detail='';hit=None
+                rows = []
                 try:
                     if track.with_suffix('.lrc').exists():
                         outcome='EXISTS';detail='Already has .lrc (skipped)'
@@ -2302,6 +2436,7 @@ def run_offline_lrclib_folder(folder):
         if interrupted:print('  Rerun option 4 to continue; songs already having .lrc are skipped.',flush=True)
 
 def main():
+    startup_started=time.monotonic()
     global ROUND, STAGED_ONLINE_MODE
     STAGED_ONLINE_MODE=False
     print(f'\n=== LRC Bulk Finder v{VERSION} | {len(PROVIDERS)} lyrics routes (some aggregate others) ===')
@@ -2411,9 +2546,10 @@ def main():
     recursive=input('Include subfolders? [Y/n]: ').strip().lower()!='n'
     HISTORY_ENABLED=input('Skip identical provider searches completed NO_MATCH in the last 7 days? [Y/n]: ').strip().lower()!='n'
     if HISTORY_ENABLED:
-        load_search_history(folder/'LRC_Completed_Search_History.jsonl')
-    it=folder.rglob('*') if recursive else folder.iterdir()
-    all_mp3,collisions=safe_audio_files(folder,recursive)
+        load_search_history(folder/'LRC_Completed_Search_History.jsonl',progress=lambda msg:print(msg,flush=True))
+    else:
+        print('PREFLIGHT HISTORY: disabled by profile; no history read',flush=True)
+    all_mp3,collisions=safe_audio_files(folder,recursive,progress=lambda msg:print(msg,flush=True))
     if collisions:print('Skipping ambiguous sidecar stems (multiple formats):',len(collisions))
     # A bounded test must not parse ID3/duration metadata for thousands of
     # unselected songs. Inventory cheap filenames first, then validate LIVE
@@ -2554,7 +2690,6 @@ def main():
     if selected_manifest:
         # An explicit retry must not reuse previous NO_MATCH checkpoints or
         # overwrite the normal scan's resumable checkpoint history.
-        from uuid import uuid4
         run_token=os.environ.get('LRC_SESSION_ID') or uuid4().hex
         if not re.fullmatch(r'[a-f0-9]{32}',run_token):raise ValueError('Invalid selective session id')
         checkpoint.path=folder/('LRC_Selective_Checkpoint_'+run_token+'.jsonl')
@@ -2568,6 +2703,8 @@ def main():
     completed_by_song={}  # help classify later-round failure accurately
     interrupted=False
     stage_counts=StageCounters()
+    print(f'STARTUP COMPLETE: setup and preflight took {time.monotonic()-startup_started:.1f}s '
+          '(includes prompt time); search-round timers start below.',flush=True)
     try:
         for rnd in (1,2,3):
             ROUND=rnd
