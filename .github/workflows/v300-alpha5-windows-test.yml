@@ -2,16 +2,16 @@ name: Windows preview, startup and STOP verification
 
 on:
   push:
-    branches: [fix/v300-startup-audit-alpha5, fix/v300-candidate-review-alpha6, release/v3.0.0-rc.1]
+    branches: [fix/v300-startup-audit-alpha5, fix/v300-candidate-review-alpha6, release/v3.0.0-rc.1, test/v3.0.0-rc.2]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
-  PREVIEW: ${{ github.ref_name == 'release/v3.0.0-rc.1' && 'RC1' || github.ref_name == 'fix/v300-candidate-review-alpha6' && 'ALPHA6' || 'ALPHA5' }}
-  TAG: ${{ github.ref_name == 'release/v3.0.0-rc.1' && 'v3.0.0-rc.1' || github.ref_name == 'fix/v300-candidate-review-alpha6' && 'v3.0.0-alpha.6' || 'v3.0.0-alpha.5' }}
-  ZIP_STEM: ${{ github.ref_name == 'release/v3.0.0-rc.1' && 'LRC_Bulk_Finder_v3_0_0_RC1_Windows' || github.ref_name == 'fix/v300-candidate-review-alpha6' && 'LRC_Bulk_Finder_v3_Alpha6_Candidate_Review_Windows_Test' || 'LRC_Bulk_Finder_v3_Alpha5_Startup_STOP_Windows_Test' }}
+  PREVIEW: ${{ github.ref_name == 'test/v3.0.0-rc.2' && 'RC2' || github.ref_name == 'release/v3.0.0-rc.1' && 'RC1' || github.ref_name == 'fix/v300-candidate-review-alpha6' && 'ALPHA6' || 'ALPHA5' }}
+  TAG: ${{ github.ref_name == 'test/v3.0.0-rc.2' && 'v3.0.0-rc.2' || github.ref_name == 'release/v3.0.0-rc.1' && 'v3.0.0-rc.1' || github.ref_name == 'fix/v300-candidate-review-alpha6' && 'v3.0.0-alpha.6' || 'v3.0.0-alpha.5' }}
+  ZIP_STEM: ${{ github.ref_name == 'test/v3.0.0-rc.2' && 'LRC_Bulk_Finder_v3_0_0_RC2_Windows' || github.ref_name == 'release/v3.0.0-rc.1' && 'LRC_Bulk_Finder_v3_0_0_RC1_Windows' || github.ref_name == 'fix/v300-candidate-review-alpha6' && 'LRC_Bulk_Finder_v3_Alpha6_Candidate_Review_Windows_Test' || 'LRC_Bulk_Finder_v3_Alpha5_Startup_STOP_Windows_Test' }}
 
 concurrency:
   group: windows-preview-${{ github.ref }}
@@ -88,6 +88,9 @@ jobs:
           Stop-Process -Id $p.Id -Force
           python QA_V291_FROZEN_GUI_TITLE.py dist/LRC_Control_Center.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test RC2 with saved profiles and real audio
+        if: github.ref_name == 'test/v3.0.0-rc.2'
+        run: python QA_V300_RC2_PROFILE.py dist/LRC_Bulk_Finder_Worker.exe
       - name: Real frozen Control Center STOP with inherited stdout and 5000 candidates
         shell: pwsh
         run: |

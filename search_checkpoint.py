@@ -7,6 +7,7 @@ song size + nanosecond modification time and identical search configuration.
 from __future__ import annotations
 import hashlib
 import json
+import math
 import os
 import uuid
 from pathlib import Path
@@ -46,9 +47,28 @@ class SearchCheckpoint:
         def consume(data,record):
             if record.get('signature')!=signature or record.get('schema')!=1:
                 return
-            path=str(record['path'])
-            stage=int(record['round'])
-            if stage not in (1,2,3):return
+            path=record['path']
+            stage=record['round']
+            if not isinstance(path,str) or not path or type(stage) is not int or stage not in (1,2,3):
+                raise ValueError('Invalid checkpoint track or round')
+            if not isinstance(record.get('status'),str) or not record['status']:
+                raise ValueError('Missing checkpoint status')
+            row=record.get('row',[])
+            if not isinstance(row,list) or (len(row)>5 and not isinstance(row[5],str)):
+                raise ValueError('Invalid checkpoint result')
+            for key in ('provider_rows','review_rows','http_rows'):
+                rows=record.get(key,[])
+                if not isinstance(rows,list) or any(not isinstance(item,list) for item in rows):
+                    raise ValueError('Invalid checkpoint details')
+            for item in record.get('provider_rows',[]):
+                if (len(item)!=8 or item[0]!=path or item[1]!=stage or
+                        not all(isinstance(item[i],str) for i in (2,3,4,6)) or
+                        type(item[5]) not in (int,float) or not 0<=item[5]<math.inf or
+                        type(item[7]) is not int or item[7]<0):
+                    raise ValueError('Invalid checkpoint provider result')
+            retry=record.get('retry_targets',[])
+            if not isinstance(retry,list) or any(not isinstance(item,str) for item in retry):
+                raise ValueError('Invalid checkpoint retry list')
             data['entries'][(path,stage)]=record
             if isinstance(record.get('run_id'),str):data['run_id']=record['run_id']
         try:
@@ -112,9 +132,17 @@ class SearchCheckpoint:
                 stream.write(b"\n")
 
     def save(self, song, stage, status, detail, retry_targets, reviewed,
-             row, review_rows, provider_rows, http_rows):
-        path=Path(song).resolve()
-        stat=path.stat()
+             row, review_rows, provider_rows, http_rows, *, expected_stamp=None):
+        try:
+            path=Path(song).resolve()
+            stat=path.stat()
+        except OSError as error:
+            print('WARNING: cannot checkpoint unavailable audio:',error)
+            return False
+        if expected_stamp is not None and expected_stamp!=(
+                stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns):
+            print('WARNING: skipping checkpoint for changed audio:',path)
+            return False
         record={
             'schema':1,'signature':self.signature,'run_id':self.run_id,
             'path':str(path),

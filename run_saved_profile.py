@@ -70,7 +70,10 @@ def run_profile(name,profiles_path=None):
         check_stop()
         print("STARTING SAVED PROFILE:",name,flush=True)
         print("Selected MP3 folder:",folder,flush=True)
-        finder.main()
+        if answers.database:
+            finder.main(profile_database=answers.database.strip('"'))
+        else:
+            finder.main()
         check_stop()  # interrupted stage may have returned after saving reports
     finally:
         builtins.input=old_input

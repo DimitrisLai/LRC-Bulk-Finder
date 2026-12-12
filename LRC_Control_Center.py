@@ -19,6 +19,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog,messagebox,scrolledtext,ttk,simpledialog
 
+from v260_studio import read_lyric_text
 from v296_provider_tiers import DISPLAY as PROVIDER_PACK_LABELS, DESCRIPTION as PACK_DESCRIPTIONS, LEGACY as PACK_LEGACY, PACKS as PROVIDER_PACK_SOURCES
 from v297_provider_intelligence import ALL_SOURCES, available_sources
 from search_profiles import (DEFAULT,PROVIDER_FAST,PROVIDER_FULL,load_profiles,
@@ -1950,8 +1951,7 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
         if not path:return
         try:
             file=Path(path)
-            if file.stat().st_size>150000:raise ValueError("Text file exceeds 150 KB preview limit")
-            source=file.read_text(encoding="utf-8-sig",errors="replace")
+            source=read_lyric_text(file, 150000)
             self.sync_source.delete("1.0","end")
             self.sync_source.insert("1.0",source)
             self.sync_status.set("Imported text. Generate estimates or start tapping.")

@@ -20,7 +20,7 @@ from v297_provider_intelligence import validate_exclusions
 from v243_contribution import export_contribution
 from runtime_paths import program_folder
 from v250_manager import record_created_file, filter_selected_tracks
-from v260_studio import TIMED, TIMESTAMP, decode_lyric_bytes
+from v260_studio import TIMED, TIMESTAMP, decode_lyric_bytes, read_lyric_text
 from incremental_library import AUDIO_EXTENSIONS, safe_audio_files, IncrementalLibrary
 import errno
 import hashlib
@@ -891,6 +891,20 @@ def song_info(path):
     return _read_audio_info(path)
 
 
+def _audio_stamp(path):
+    """Fingerprint the file whose metadata is used for this search."""
+    try:
+        info=path.stat()
+        return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def _check_audio(path,original):
+    if original is None or original!=_audio_stamp(path):
+        raise OSError('Audio moved, changed or unavailable during search. Scan this track again.')
+
+
 def bounded_preflight_metadata(candidates,limit,read_info,live_check,check_cancel,report=print):
     """Validate only selected eligible tracks; keep title-tag LIVE exclusions.
 
@@ -1230,7 +1244,22 @@ def export_review_candidates(track,rnd,review,review_folder=None):
     # No reason to leave an unverified sidecar if verified lyrics were installed.
     if track.with_suffix('.lrc').exists():
         return [[str(track),rnd,p,t,a,n,''] for p,t,a,n,_ in review.items]
+    # Resolve matches before allocating any slots. A second search can
+    # return the providers in reverse order, or leave gaps after review.
+    wanted={row[-1] for row in review.items if row[-1]}
     body_to_path={}
+    if wanted:
+        for index in range(1,101):
+            target=candidate_path(track,index)
+            if not target.is_file():continue
+            try:
+                old=read_lyric_text(target)
+            except (OSError,ValueError):
+                continue  # preserve unreadable, oversized and linked sidecars
+            if old in wanted:
+                body_to_path[old]=str(target)
+                wanted.remove(old)
+                if not wanted:break
     position=1
     for provider,title,artist,note,body in review.items:
         saved_path=''
@@ -1243,14 +1272,6 @@ def export_review_candidates(track,rnd,review,review_folder=None):
             while position<=100:
                 target=candidate_path(track,position)
                 if target.exists():
-                    try:
-                        old=target.read_text(encoding='utf-8-sig')
-                        if old==body:
-                            saved_path=str(target)
-                            body_to_path[body]=saved_path
-                            break
-                    except (OSError,UnicodeError):
-                        pass
                     position+=1
                     continue
                 try:
@@ -2220,6 +2241,7 @@ def run_lrclib_catchup(folder):
             results.append([str(path),'LIVE_SKIPPED','no search',''])
             continue
         try:
+            original=_audio_stamp(path)
             title,artist,album,duration=song_info(path)
             if is_live_track(title):
                 results.append([str(path),'LIVE_SKIPPED','no search',''])
@@ -2231,6 +2253,7 @@ def run_lrclib_catchup(folder):
             review=CandidateReview(); timing=[]; traces=[]
             hit,status,detail,calls=search_song(title,artist,album,duration,review,
                 only_providers=('LRCLIB',),timings=timing,request_traces=traces)
+            _check_audio(path,original)
             if hit:
                 try:
                     save_hit(path,hit);saved+=1;status='SAVED'
@@ -2374,6 +2397,7 @@ def run_offline_lrclib_folder(folder):
                     elif is_live_track(track.stem):
                         outcome='LIVE_SKIPPED';detail='Filename LIVE'
                     else:
+                        original=_audio_stamp(track)
                         title,artist,album,duration=song_info(track)
                         if is_live_track(title):
                             outcome='LIVE_SKIPPED';detail='ID3 title LIVE'
@@ -2389,6 +2413,7 @@ def run_offline_lrclib_folder(folder):
                                 hit=local_lrclib_search(title,artist,duration,review)
                             finally:
                                 ACTIVE_HTTP_TRACE=None
+                            _check_audio(track,original)
                             local_error=next((e['detail'] for e in traces if e['status']=='LOCAL_DB_ERROR'),None)
                             if local_error:
                                 outcome='ERROR';detail='Offline database lookup failure: '+str(local_error)
@@ -2435,7 +2460,8 @@ def run_offline_lrclib_folder(folder):
         print('  Review:',review_path,flush=True)
         if interrupted:print('  Rerun option 4 to continue; songs already having .lrc are skipped.',flush=True)
 
-def main():
+def main(*, profile_database=None):
+    global LOCAL_LRCLIB
     startup_started=time.monotonic()
     global ROUND, STAGED_ONLINE_MODE
     STAGED_ONLINE_MODE=False
@@ -2480,8 +2506,19 @@ def main():
     if action=='3':
         run_lrclib_catchup(folder)
         return
+    # A saved profile is local to this run. Never replace the shared CLI
+    # location or silently switch to a different snapshot on a path error.
+    if profile_database:
+        LOCAL_LRCLIB=None
+        try:
+            LOCAL_LRCLIB=LocalLRCLIB(profile_database)
+            print('LOCAL LRCLIB: PROFILE —',LOCAL_LRCLIB.path,flush=True)
+        except (OSError,ValueError,RuntimeError) as error:
+            if action in ('4','5'):
+                raise ValueError(f'Cannot use profile database {profile_database}: {error}') from error
+            print('Optional profile database unavailable. Continuing online:',error,flush=True)
     if action=='4':
-        if not ensure_local_lrclib_config(program_folder()):
+        if not profile_database and not ensure_local_lrclib_config(program_folder()):
             return
         run_offline_lrclib_folder(folder)
         return
@@ -2491,11 +2528,11 @@ def main():
         return
     staged_mode=action=='5'
     if staged_mode:
-        if not ensure_local_lrclib_config(program_folder()):
+        if not profile_database and not ensure_local_lrclib_config(program_folder()):
             print('Offline-first requires the downloaded LRCLIB SQLite file. No online-only fallback.')
             return
         print('STAGED SEARCH: 1/3 offline for all; 2/3 online for misses; 3/3 timeouts only.')
-    else:
+    elif not profile_database:
         configure_local_lrclib(program_folder())
     load_provider_cooldowns(folder/'LRC_Provider_Cooldowns.json')
     configure_lrclib_contact(program_folder())
@@ -2583,8 +2620,12 @@ def main():
         if limit<=0:return
     print(f'PREFLIGHT METADATA: reading up to {limit if limit is not None else "ALL"} eligible songs '
           f'({len(candidates):,} candidates); cancellation available.',flush=True)
+    track_stamps={}
+    def snapshot_metadata(track):
+        track_stamps[track]=_audio_stamp(track)
+        return song_info(track)
     missing,metadata_cache,tag_live=bounded_preflight_metadata(
-        candidates,limit,song_info,is_live_track,check_stop,
+        candidates,limit,snapshot_metadata,is_live_track,check_stop,
         lambda msg:print(msg,flush=True))
     live_skipped.extend(tag_live)
     print(f'PREFLIGHT COMPLETE: {len(missing):,} songs queued; '
@@ -2727,6 +2768,22 @@ def main():
                     break
                 track_started=time.monotonic()
                 print(f'[{index}/{len(current)}] {path.name}',flush=True)
+                original=track_stamps.get(path)
+                def skip_changed_audio():
+                    try:
+                        _check_audio(path,original)
+                        return False
+                    except OSError as error:
+                        # Keep the report, discard stale metadata and results.
+                        # No retry or completed checkpoint for a different file.
+                        states[path]=('SERVER_ERROR',str(error))
+                        rows.append([str(path),rnd,'SERVER_ERROR',str(error),'','',''])
+                        progress.complete(time.monotonic()-track_started)
+                        print('  SERVER_ERROR:',error,flush=True)
+                        print('  '+progress.line(),flush=True)
+                        print(stage_counts.add(path,'SERVER_ERROR',reviewed=False),flush=True)
+                        return True
+                if skip_changed_audio():continue
                 previous=checkpoint.get(path,rnd)
                 if previous:
                     # A completed stage is not re-run on a restarted session.
@@ -2747,7 +2804,7 @@ def main():
                     provider_rows.extend(stage_old_provider_rows)
                     http_rows.extend(previous.get('http_rows',[]))
                     provider_performance.record_rows(
-                        stage_old_provider_rows,checkpoint_config+checkpoint.run_id,path.stat().st_mtime_ns)
+                        stage_old_provider_rows,checkpoint_config+checkpoint.run_id,original[3])
                     if previous.get('reviewed'):
                         reviewed_by_song.add(path)
                     if previous['status']=='TIMEOUT':
@@ -2822,6 +2879,7 @@ def main():
                                     'NOT_FOUND','NOT_FOUND_PARTIAL'):
                                 status='REVIEW_PARTIAL'
                                 detail+='; earlier round candidate(s) still require review'
+                        if skip_changed_audio():continue
                         if hit:
                             try:
                                 check_stop()
@@ -2839,6 +2897,7 @@ def main():
                     interrupted=True
                     break
                 except Exception as ex:
+                    if skip_changed_audio():continue
                     status='SERVER_ERROR';detail=f'Unexpected error {type(ex).__name__}: {str(ex)[:120]}'
                 if review.items:
                     reviewed_by_song.add(path)
@@ -2886,12 +2945,12 @@ def main():
                 # next track; old stage rows are replayed from this same file.
                 checkpoint.save(path,rnd,status,detail,new_retry,
                     path in reviewed_by_song,stage_row,stage_reviews,
-                    provider_rows[provider_start:],http_rows[http_start:])
+                    provider_rows[provider_start:],http_rows[http_start:],expected_stamp=original)
                 # Only real per-provider completed outcomes count. Cached,
                 # skipped and 401/429 circuit responses do not boost scores.
                 provider_performance.record_rows(
                     provider_rows[provider_start:],checkpoint_config+checkpoint.run_id,
-                    path.stat().st_mtime_ns)
+                    original[3])
                 progress.complete(time.monotonic()-track_started)
                 print(f'  {status}: {detail}',flush=True)
                 print('  '+progress.line(),flush=True)

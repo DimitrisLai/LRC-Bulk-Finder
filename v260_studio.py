@@ -117,8 +117,14 @@ def decode_lyric_bytes(data: bytes) -> str:
         return data.decode("cp1253")
 
 
+def read_lyric_text(path: str | Path, max_bytes: int = MAX_LRC_BYTES) -> str:
+    """Decode before editing and use the same newlines as a Tk text widget."""
+    text = decode_lyric_bytes(read_lyric_bytes(path, max_bytes))
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def read_lyric_file(path: str | Path) -> list[LyricLine]:
-    return parse_lrc(decode_lyric_bytes(read_lyric_bytes(path, MAX_LRC_BYTES)))
+    return parse_lrc(read_lyric_text(path))
 
 
 def render_candidate(lines: list[LyricLine]) -> str:
