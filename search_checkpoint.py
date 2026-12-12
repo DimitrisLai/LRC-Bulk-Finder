@@ -61,7 +61,7 @@ class SearchCheckpoint:
                 if not isinstance(rows,list) or any(not isinstance(item,list) for item in rows):
                     raise ValueError('Invalid checkpoint details')
             for item in record.get('provider_rows',[]):
-                if (len(item)!=8 or item[0]!=path or item[1]!=stage or
+                if (len(item)!=8 or not isinstance(item[0],str) or item[1]!=stage or
                         not all(isinstance(item[i],str) for i in (2,3,4,6)) or
                         type(item[5]) not in (int,float) or not 0<=item[5]<math.inf or
                         type(item[7]) is not int or item[7]<0):

@@ -194,3 +194,13 @@ class Acceptance(unittest.TestCase):
             self.profile(db,"5")
         self.assertEqual(self.source.read_text(encoding="utf-8"), GREEK)
         self.assertNotEqual(cfg.read_text(encoding="utf-8"), str(db))
+
+    def test_checkpoint_can_replay_display_path_distinct_from_canonical_path(self):
+        state = SearchCheckpoint(self.music,"test","sig")
+        # A report can use a relative, short or user-typed path. Its spelling
+        # can differ from the resolved checkpoint key on Windows.
+        provider = [self.track.name,1,"LRCLIB","NO_MATCH","",0.1,"",1]
+        state.save(self.track,1,"NOT_FOUND","ok",set(),False,[],[],[provider],[])
+        record = SearchCheckpoint(self.music,"test","sig").get(self.track,1)
+        self.assertIsNotNone(record)
+        self.assertEqual(record["provider_rows"],[provider])
