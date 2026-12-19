@@ -2,11 +2,11 @@
 
 **Synchronized lyrics for your entire MP3 collection — online or offline.**
 
-**Windows · v3.0.0 RC1 · Created by Dimitris L.**
+**Windows · v3.0.0 RC2 · Created by Dimitris L.**
 
-[![Download Windows RC1](https://img.shields.io/badge/Download_for_Windows-v3.0.0_RC1-176C4C?style=for-the-badge)](https://github.com/DimitrisLai/LRC-Bulk-Finder/releases/download/v3.0.0-rc.1/LRC_Bulk_Finder_v3_0_0_RC1_Windows.zip)
+[![Download Windows RC2](https://img.shields.io/badge/Download_for_Windows-v3.0.0_RC2-176C4C?style=for-the-badge)](https://github.com/DimitrisLai/LRC-Bulk-Finder/releases/download/v3.0.0-rc.2/LRC_Bulk_Finder_v3_0_0_RC2_Windows.zip)
 
-Extract the entire ZIP and open **LRC_Control_Center.exe**. [Release candidate notes](README_V300_RC1.md)
+Extract the entire ZIP and open **LRC_Control_Center.exe**. [Release candidate notes](README_V300_RC2.md)
 
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![MIT License](https://img.shields.io/badge/License-MIT-green)

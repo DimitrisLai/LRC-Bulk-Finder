@@ -131,7 +131,7 @@ jobs:
           retention-days: 30
 
   publish-preview:
-    if: github.repository == 'DimitrisLai/LRC-Bulk-Finder' && (github.ref_name == 'release/v3.0.0-rc.1' || github.ref_name == 'fix/v300-candidate-review-alpha6' || github.ref_name == 'fix/v300-startup-audit-alpha5')
+    if: github.repository == 'DimitrisLai/LRC-Bulk-Finder' && (github.ref_name == 'test/v3.0.0-rc.2' || github.ref_name == 'release/v3.0.0-rc.1' || github.ref_name == 'fix/v300-candidate-review-alpha6' || github.ref_name == 'fix/v300-startup-audit-alpha5')
     permissions:
       contents: write
     needs: windows-preview
