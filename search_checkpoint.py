@@ -7,9 +7,11 @@ song size + nanosecond modification time and identical search configuration.
 from __future__ import annotations
 import hashlib
 import json
+import math
 import os
 import uuid
 from pathlib import Path
+from startup_io import read_jsonl_snapshot, StartupBudgetExceeded
 
 
 def checkpoint_signature(version, settings, config_files=(), snapshot=None):
@@ -42,27 +44,43 @@ class SearchCheckpoint:
         self.entries={}
         self.loaded=0
         self.invalid_lines=0
-        if self.path.is_file():
-            try:
-                with self.path.open(encoding='utf-8') as source:
-                    for line in source:
-                        try:
-                            record=json.loads(line)
-                            if (record.get('signature')!=signature or
-                                    record.get('schema')!=1):
-                                continue
-                            path=str(record['path'])
-                            stage=int(record['round'])
-                            if stage not in (1,2,3):continue
-                            self.entries[(path,stage)]=record
-                            if isinstance(record.get('run_id'),str):
-                                self.run_id=record['run_id']
-                        except (ValueError,KeyError,TypeError,AttributeError):
-                            self.invalid_lines+=1
-                            continue  # tolerate truncated/interrupted JSONL lines
-                self.loaded=len(self.entries)
-            except OSError as error:
-                print('Warning: cannot load search checkpoint:',error)
+        def consume(data,record):
+            if record.get('signature')!=signature or record.get('schema')!=1:
+                return
+            path=record['path']
+            stage=record['round']
+            if not isinstance(path,str) or not path or type(stage) is not int or stage not in (1,2,3):
+                raise ValueError('Invalid checkpoint track or round')
+            if not isinstance(record.get('status'),str) or not record['status']:
+                raise ValueError('Missing checkpoint status')
+            row=record.get('row',[])
+            if not isinstance(row,list) or (len(row)>5 and not isinstance(row[5],str)):
+                raise ValueError('Invalid checkpoint result')
+            for key in ('provider_rows','review_rows','http_rows'):
+                rows=record.get(key,[])
+                if not isinstance(rows,list) or any(not isinstance(item,list) for item in rows):
+                    raise ValueError('Invalid checkpoint details')
+            for item in record.get('provider_rows',[]):
+                if (len(item)!=8 or not isinstance(item[0],str) or item[1]!=stage or
+                        not all(isinstance(item[i],str) for i in (2,3,4,6)) or
+                        type(item[5]) not in (int,float) or not 0<=item[5]<math.inf or
+                        type(item[7]) is not int or item[7]<0):
+                    raise ValueError('Invalid checkpoint provider result')
+            retry=record.get('retry_targets',[])
+            if not isinstance(retry,list) or any(not isinstance(item,str) for item in retry):
+                raise ValueError('Invalid checkpoint retry list')
+            data['entries'][(path,stage)]=record
+            if isinstance(record.get('run_id'),str):data['run_id']=record['run_id']
+        try:
+            data=read_jsonl_snapshot(self.path,lambda:{'entries':{},'run_id':self.run_id,'invalid':0},consume,
+                label='PREFLIGHT CHECKPOINT',progress=lambda msg:print(msg,flush=True),
+                max_record_bytes=4*1024*1024,on_invalid=lambda data:data.update(invalid=data['invalid']+1))
+            self.entries=data['entries']
+            self.run_id=data['run_id']
+            self.loaded=len(self.entries)
+            self.invalid_lines=data['invalid']
+        except (OSError,StartupBudgetExceeded) as error:
+            print('Resume cache unavailable this run; original checkpoint preserved:',error,flush=True)
 
     def get(self, song, stage):
         path=Path(song)
@@ -75,7 +93,7 @@ class SearchCheckpoint:
                 return None
             if record.get('status') in ('SAVED','EXISTS') and not path.with_suffix('.lrc').is_file():
                 return None
-            if record.get('status') in ('INTERRUPTED','SERVER_ERROR'):
+            if record.get('status') in ('INTERRUPTED','SERVER_ERROR','DEFERRED_RATE_LIMIT'):
                 return None
         except OSError:
             return None
@@ -114,9 +132,17 @@ class SearchCheckpoint:
                 stream.write(b"\n")
 
     def save(self, song, stage, status, detail, retry_targets, reviewed,
-             row, review_rows, provider_rows, http_rows):
-        path=Path(song).resolve()
-        stat=path.stat()
+             row, review_rows, provider_rows, http_rows, *, expected_stamp=None):
+        try:
+            path=Path(song).resolve()
+            stat=path.stat()
+        except OSError as error:
+            print('WARNING: cannot checkpoint unavailable audio:',error)
+            return False
+        if expected_stamp is not None and expected_stamp!=(
+                stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns):
+            print('WARNING: skipping checkpoint for changed audio:',path)
+            return False
         record={
             'schema':1,'signature':self.signature,'run_id':self.run_id,
             'path':str(path),

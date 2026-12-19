@@ -16,10 +16,11 @@ from tkinter import ttk, scrolledtext
 
 from v245_features import (scan_library, inventory_counts, export_inventory,
     check_github_update, save_diagnostics, shift_lrc_timestamps, save_shifted_candidate,
-    MAX_LRC_BYTES, VERSION)
+    MAX_LRC_BYTES, DISPLAY_VERSION)
 from runtime_paths import program_folder
 from search_profiles import DEFAULT
 from v250_gui import V250Mixin
+from v260_studio import read_lyric_text
 
 
 class V245Mixin(V250Mixin):
@@ -126,9 +127,9 @@ class V245Mixin(V250Mixin):
         self.update_notice.set('Checking the official GitHub release...')
         def job():
             try:
-                result=check_github_update(VERSION)
+                result=check_github_update(DISPLAY_VERSION)
                 text=('New version available: '+result['latest'] if result['newer']
-                      else 'You already have the latest version ('+VERSION+').')
+                      else 'Installed: '+DISPLAY_VERSION+' | Latest public release: '+result['latest'])
                 self._v245_queue.put(('update',{'message':text,
                     'url':result['url'] if result['newer'] else None}))
             except Exception as ex:
@@ -314,10 +315,9 @@ class V245Mixin(V250Mixin):
             track=Path(self.repair_audio.get())
             if not src.is_file() or src.is_symlink() or not track.is_file() or track.is_symlink():
                 raise ValueError('Choose an existing audio track and its LRC file')
-            if src.stat().st_size>MAX_LRC_BYTES:raise ValueError('LRC file is larger than 150 KB')
             if src.parent!=track.parent:
                 raise ValueError('Audio and LRC must be in the same folder')
-            source=src.read_text(encoding='utf-8-sig',errors='replace')
+            source=read_lyric_text(src, MAX_LRC_BYTES)
             shifted,n=shift_lrc_timestamps(source,self.repair_offset.get())
             self.repair_preview_value=shifted
             self.repair_preview_sources=(str(track),str(src),self.repair_offset.get(),src.stat().st_mtime_ns)

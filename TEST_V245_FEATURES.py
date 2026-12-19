@@ -114,6 +114,20 @@ class V245CoreTests(unittest.TestCase):
         self.assertTrue(r['newer'])
         self.assertEqual(urls,[('https://api.github.com/repos/DimitrisLai/LRC-Bulk-Finder/releases/latest',7)])
 
+    def test_release_candidate_updates_only_to_same_or_newer_public_version(self):
+        class Release:
+            def __init__(self, version):
+                self.version = version
+            def __enter__(self):return self
+            def __exit__(self, *args):pass
+            def read(self, limit):
+                return json.dumps({'tag_name': self.version, 'html_url':
+                    'https://github.com/DimitrisLai/LRC-Bulk-Finder/releases/tag/' + self.version}).encode()
+        for tag, newer in [('v2.9.10', False), ('v3.0.0', True), ('v3.1.0', True)]:
+            with self.subTest(tag=tag):
+                result = f.check_github_update('3.0.0 RC1', opener=lambda *a, **kw: Release(tag))
+                self.assertEqual(result['newer'], newer)
+
     def test_github_check_rejects_external_url(self):
         class R:
             def __enter__(self):return self

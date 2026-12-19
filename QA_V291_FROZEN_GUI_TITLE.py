@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from v245_features import VERSION
+from v245_features import DISPLAY_VERSION as VERSION
 
 
 def visible_control_center_titles():
