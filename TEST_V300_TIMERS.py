@@ -1,5 +1,6 @@
 """Timer cleanup regressions, with real Tcl timers and optional native windows."""
 from __future__ import annotations
+from contextlib import ExitStack
 import os
 import queue
 import sys
@@ -138,8 +139,11 @@ class TimerLifecycle(unittest.TestCase):
 @unittest.skipUnless(sys.platform=="win32" or os.environ.get("DISPLAY"),"Tk desktop required for window lifecycle")
 class DesktopTimerTests(unittest.TestCase):
     def setUp(self):
-        folder=self.enterContext(tempfile.TemporaryDirectory())
-        self.enterContext(mock.patch.dict(os.environ,APPDATA=folder,LOCALAPPDATA=folder))
+        # TestCase.enterContext is unavailable on the supported Python 3.10.
+        contexts = ExitStack()
+        self.addCleanup(contexts.close)
+        folder = contexts.enter_context(tempfile.TemporaryDirectory())
+        contexts.enter_context(mock.patch.dict(os.environ, APPDATA=folder, LOCALAPPDATA=folder))
 
     def test_native_close_and_reopen(self):
         for _ in range(3):

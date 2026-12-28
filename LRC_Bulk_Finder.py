@@ -59,7 +59,7 @@ except ImportError as ex:
     raise SystemExit(2)
 
 VERSION = '3.0.0'
-HEADERS = {'User-Agent': 'LRCBulkFinder/2.5.0',
+HEADERS = {'User-Agent': f'LRCBulkFinder/{VERSION}',
            'Accept': 'application/json, text/plain'}
 LRCLIB_IDENTIFIED = False
 LRCLIB_USER_AGENT = ''

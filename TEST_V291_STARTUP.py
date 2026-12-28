@@ -14,6 +14,7 @@ class WorkerStartupTests(unittest.TestCase):
     def test_version_single_truth_and_engine_match(self):
         self.assertEqual(VERSION,"3.0.0")
         self.assertEqual(VERSION,engine.VERSION)
+        self.assertEqual(engine.HEADERS['User-Agent'], f"LRCBulkFinder/{VERSION}")
     def test_worker_without_profile_helpfully_identifies_gui(self):
         output=io.StringIO()
         with contextlib.redirect_stderr(output):
