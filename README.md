@@ -62,7 +62,7 @@ Include your app and Windows versions, the search mode, steps to reproduce the i
 
 ## 🛠️ Build and documentation
 
-For development use Python 3.10+ and install `mutagen Unidecode requests` for the basic offline tests. Run `python -m unittest discover -p "TEST_*.py" -v`. To build the Windows ZIP from a checkout, use 64-bit Python 3.12 in a clean environment.
+For development use Python 3.10+ and install `mutagen Unidecode requests syncedlyrics` for the basic offline tests. Run `python -m unittest discover -p "TEST_*.py" -v`. To build the Windows ZIP from a checkout, use 64-bit Python 3.12 in a clean environment.
 
 ```powershell
 python -m pip install -r requirements-windows-300.txt

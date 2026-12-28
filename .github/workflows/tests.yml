@@ -33,6 +33,6 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies for offline tests
-        run: python -m pip install mutagen Unidecode requests
+        run: python -m pip install mutagen Unidecode requests syncedlyrics
       - name: Run offline safety and feature tests
         run: python -m unittest discover -p 'TEST_*.py' -v
