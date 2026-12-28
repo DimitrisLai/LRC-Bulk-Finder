@@ -1,7 +1,7 @@
 """Opt-in provider benchmarking and per-profile exclusions (v2.9.7).
 
-The benchmark deliberately never writes LRC/candidate/audio files. Only one
-aggregate report is created under the user's application-data directory.
+The benchmark leaves the music folder unchanged. Aggregate reports and
+provider rate limits are stored under the user's application-data directory.
 Existing source selection and strict provider identity checks are reused.
 """
 from __future__ import annotations
@@ -60,6 +60,7 @@ def select_sample(folder,count,recursive=True,*,files=None,read_info=None,skip_l
     """
     import LRC_Bulk_Finder as finder
     from incremental_library import safe_audio_files
+    from mutagen import MutagenError
     from stop_control import check_stop
     base=Path(folder).expanduser()
     if not base.is_dir():raise ValueError("Selected music folder does not exist")
@@ -79,7 +80,8 @@ def select_sample(folder,count,recursive=True,*,files=None,read_info=None,skip_l
         if live(p.name):continue
         try:
             title,artist,album,duration=reader(p)
-        except (OSError,ValueError,TypeError):
+        except (OSError,ValueError,TypeError,MutagenError):
+            # A damaged audio header must not abort the remaining sample.
             continue
         if not title or not artist or live(title):
             continue
@@ -180,7 +182,7 @@ def benchmark(folder,pack,mode,exclusions,limit=10,recursive=True,*,runner=None,
     finder.COMPLETE_FIRST_PASS=False
     finder.ACTIVE_PROVIDERS=sources
     finder.blocked.clear()
-    finder.load_provider_cooldowns(Path(folder)/"LRC_Provider_Cooldowns.json")
+    finder.load_library_cooldowns(folder)
     from runtime_paths import program_folder
     finder.configure_lrclib_contact(program_folder())
     search=runner if runner is not None else finder.search_song
@@ -225,5 +227,5 @@ def benchmark(folder,pack,mode,exclusions,limit=10,recursive=True,*,runner=None,
         report=report_csv(metrics,len(sources),completed,time.monotonic()-began,
                           stopped,folder=report_folder)
         print("BENCHMARK REPORT: "+str(report),flush=True)
-        print("BENCHMARK NO AUDIO WRITES: only an aggregate report was created.",flush=True)
+        print("BENCHMARK NO AUDIO WRITES: report and any rate limits stored in app data.",flush=True)
     return metrics,report,stopped

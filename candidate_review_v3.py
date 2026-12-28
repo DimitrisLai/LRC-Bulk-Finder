@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Optional
 
 from v260_studio import LyricLine, decode_lyric_bytes, parse_lrc, read_lyric_bytes
+from sidecar_ownership import protected
 from v270_precision import validate_timing
 
 MAX_PREVIEW_BYTES = 160_000
@@ -59,6 +60,7 @@ def group_candidates(items):
     """
     mapping = {}
     for item in items:
+        if item.get("protected"):continue
         stem, _ = _name_and_index(item)
         path = Path(item["path"])
         key = str(path.parent.absolute()) + "\0" + normcase(stem)
@@ -84,6 +86,8 @@ def read_snapshot(item, duration=0.0):
     path = Path(item["path"])
     try:
         _name_and_index(item)
+        if item.get("protected") or protected(path):
+            raise ValueError("Protected primary LRC or unsafe symbolic link")
         raw = read_lyric_bytes(path, MAX_PREVIEW_BYTES)
         lines = tuple(parse_lrc(decode_lyric_bytes(raw)))
         warnings = tuple(f"Line {w.line}: {w.message}" for w in

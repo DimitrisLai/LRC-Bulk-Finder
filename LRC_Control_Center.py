@@ -4,6 +4,7 @@ Search runs execute in a separate Python process using the unchanged strict
 matching engine; GUI never writes MP3/audio/ID3 or unmarked 'verified' lyrics.
 """
 from __future__ import annotations
+import csv
 import os
 import queue
 import re
@@ -54,6 +55,11 @@ from v290_smart_gui import V290Mixin
 class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
     def __init__(self):
         super().__init__()
+        if sys.platform == 'win32':
+            try:
+                self.iconbitmap(default=str(Path(__file__).resolve().parent / 'assets' / 'lrc.ico'))
+            except (OSError, tk.TclError):
+                pass  # An optional icon must never prevent startup.
         self.title(f"LRC Bulk Finder v{APP_VERSION} — Control Center")
         self.gui_locale=GuiLocale(read_language())
         self.appearance_mode=read_mode()
@@ -80,6 +86,8 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
         self.active_action=None
         self.benchmark_process=None
         self.benchmark_stop_requested=False
+        self._benchmark_error=""
+        self._benchmark_report=""
         self.messages=queue.Queue()
         self.review_rows={}
         self.review_all_rows=[]
@@ -97,8 +105,45 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
         self._refresh_profiles()
         self._init_language_status_tracking()
         self._refresh_language()
-        self.after(110,self._poll)
+        self._schedule_ui_timer(110,self._poll)
         self.protocol("WM_DELETE_WINDOW",self._close)
+
+    _ui_destroying=False
+
+    def _schedule_ui_timer(self,delay,callback,*args):
+        """Own one pending Tcl timer per UI task, including rearmed polls."""
+        if self._ui_destroying:
+            return
+        pending=self.__dict__.setdefault("_ui_timers",{})
+        if callback in pending:
+            # A manual poll must not fork a second recurring timer. A new
+            # countdown, on the other hand, supersedes its earlier arguments.
+            if not args:
+                return
+            self.after_cancel(pending.pop(callback))
+
+        def dispatch():
+            pending.pop(callback,None)
+            if not self._ui_destroying:
+                callback(*args)
+
+        dispatch.__name__=getattr(callback,"__name__","ui_timer")
+        pending[callback]=self.after(delay,dispatch)
+
+    def destroy(self):
+        # Tk deletes Python commands during destroy, but the Tcl event loop
+        # can outlive those commands. Cancel only this controller's timers.
+        if self._ui_destroying:
+            return
+        self._ui_destroying=True
+        pending=self.__dict__.pop("_ui_timers",{})
+        for timer in pending.values():
+            try:
+                self.after_cancel(timer)
+            except tk.TclError:
+                pass  # The interpreter may already have removed this timer.
+        pending.clear()
+        super().destroy()
 
     def _tr(self,value):
         return self.gui_locale.tr(value)
@@ -171,7 +216,8 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
     def _init_language_status_tracking(self):
         # Keep the canonical status text, so reversing Greek to English never
         # damages file paths, counters, logs or current search state.
-        for var in (self.phase,self.progress_text,self.sync_status,self.preset_description):
+        for var in (self.phase,self.progress_text,self.sync_status,self.preset_description,
+                    self.benchmark_status):
             self._status_vars[str(var)]=(var,var.get())
             var.trace_add('write',lambda *args,v=var:self._status_changed(v))
 
@@ -391,12 +437,13 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
                          "Finish or stop candidate promotion before benchmarking.")
             return
         # Unlike a real search, this does not save a profile, open a creation
-        # journal or install any lyrics. It only creates a CSV of aggregate data.
+        # journal or install any lyrics. Provider cooldowns live in app data.
         if self._search_is_active_or_stopping():
             self._dialog("showwarning","Search running",
                          "Finish the current search before benchmarking providers.")
             return
-        if self.benchmark_process is not None and self.benchmark_process.poll() is None:
+        # Wait for the reader's final event before allowing a new benchmark.
+        if self.benchmark_process is not None:
             return
         if self.g2g_setup_process is not None and self.g2g_setup_process.poll() is None:
             self._dialog("showwarning","Installation running",
@@ -413,13 +460,11 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
             return
         # A source benchmark is intentionally live, even if the selected search
         # action is OFFLINE ONLY. State this explicitly and require confirmation.
-        note=("Perform a LIVE online test of "+str(selected)+" songs using "
-              +str(len(self._base_pack_sources())-len(profile["provider_exclusions"]))+
-              " enabled sources?\n\n"
-              "No LRC, candidates, MP3s or tags will be created or edited. "
-              "Only an aggregate CSV is written to your personal application-data folder. "
-              "This makes REAL provider network requests, which may take minutes "
-              "and must respect rate limits, provider cooldowns and server restrictions.")
+        note=self._tr("Run a LIVE online test of up to {songs} songs with {sources} providers?").format(
+            songs=selected,sources=len(self._base_pack_sources())-len(profile["provider_exclusions"]))
+        note+="\n\n"+self._tr(
+            "This sends real requests and may take several minutes. Your music folder stays unchanged. "
+            "The aggregate CSV and provider cooldowns are stored in application data.")
         if not self._dialog("askyesno","Test My Providers",note):
             return
         if getattr(sys,"frozen",False):
@@ -457,9 +502,11 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
             self._dialog("showerror","Benchmark cannot start",str(error))
             return
         self.benchmark_stop_requested=False
+        self._benchmark_error=""
+        self._benchmark_report=""
         self.benchmark_start_button.configure(state="disabled")
         self.benchmark_stop_button.configure(state="normal")
-        self.benchmark_status.set("Provider test running (read-only). Reports will remain in app data.")
+        self.benchmark_status.set("Testing providers. Your music folder stays unchanged.")
         self.benchmark_tree.delete(*self.benchmark_tree.get_children())
         threading.Thread(target=self._read_benchmark_process,
                          args=(self.benchmark_process,),daemon=True).start()
@@ -470,8 +517,45 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
                 self.messages.put(("benchmark_line",line.rstrip("\r\n")))
             self.messages.put(("benchmark_done",process.wait()))
         except (OSError,ValueError) as error:
-            self.messages.put(("benchmark_line","Reader error: "+str(error)))
+            self.messages.put(("benchmark_line","BENCHMARK ERROR: Reader error: "+str(error)))
             self.messages.put(("benchmark_done",process.poll() or 2))
+
+    def _benchmark_line(self,line):
+        # Append to the visible log without feeding a benchmark into the live
+        # search counters. Keep the specific failure through the exit event.
+        self._append_log_line("[Benchmark] "+line)
+        if line.startswith("BENCHMARK ERROR: "):
+            reason=line.removeprefix("BENCHMARK ERROR: ")
+            if reason=="No eligible songs with title and artist in selected folder":
+                reason="No eligible songs with title and artist. Choose a folder with readable audio and check the tags or Artist - Title filenames."
+            self._benchmark_error=reason
+        elif line.startswith("BENCHMARK REPORT: "):
+            path=line.removeprefix("BENCHMARK REPORT: ")
+            try:
+                self._load_benchmark_report(path)
+                self._benchmark_report=path
+            except (OSError,ValueError,KeyError,csv.Error) as error:
+                self._benchmark_error=self._benchmark_error or "Report could not be opened: "+str(error)
+        elif line.startswith("BENCHMARK PROGRESS: ") and not self.benchmark_stop_requested:
+            self.benchmark_status.set(line)
+        if self._benchmark_error:
+            self.benchmark_status.set(self._benchmark_error)
+
+    def _benchmark_done(self,code):
+        self.benchmark_process=None
+        self.benchmark_start_button.configure(state="normal")
+        self.benchmark_stop_button.configure(state="disabled")
+        if self._benchmark_error:
+            self.benchmark_status.set(self._benchmark_error)
+        elif code==130 or self.benchmark_stop_requested:
+            status=self._tr("Provider test stopped.")
+            if self._benchmark_report:
+                status+=" "+self._tr("Partial report: ")+self._benchmark_report
+            self.benchmark_status.set(status)
+        elif code!=0:
+            self.benchmark_status.set(self._tr("Provider test failed (exit {code}). See the progress log.").format(code=code))
+        elif not self._benchmark_report:
+            self.benchmark_status.set("Provider test finished without a report.")
 
     def _stop_provider_benchmark(self):
         process=self.benchmark_process
@@ -489,7 +573,6 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
             ("benchmark_stop",kill_search_process(process))),daemon=True).start()
 
     def _load_benchmark_report(self,path):
-        import csv
         self.benchmark_tree.delete(*self.benchmark_tree.get_children())
         with Path(path).open(encoding="utf-8-sig",newline="") as f:
             rows=list(csv.DictReader(f))
@@ -1415,24 +1498,9 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
                                 if rows:self._open_candidate_stage1()
                                 else:self._dialog("showinfo","Candidate Review","No candidates found in the selected folder.")
                 elif kind=="benchmark_line":
-                    if data.startswith("BENCHMARK REPORT: "):
-                        report_path=data.split("BENCHMARK REPORT: ",1)[1]
-                        try:self._load_benchmark_report(report_path)
-                        except (OSError,ValueError,KeyError) as error:
-                            self.benchmark_status.set("Report could not be opened: "+str(error))
-                    elif data.startswith("BENCHMARK PROGRESS: "):
-                        self.benchmark_status.set(data)
-                    elif data.startswith("BENCHMARK ERROR: "):
-                        self.benchmark_status.set(data)
+                    self._benchmark_line(data)
                 elif kind=="benchmark_done":
-                    self.benchmark_process=None
-                    self.benchmark_start_button.configure(state="normal")
-                    self.benchmark_stop_button.configure(state="disabled")
-                    if data!=0:
-                        self.benchmark_status.set("Benchmark stopped (exit "+str(data)+
-                                                  "). See details in worker log/report.")
-                    elif not self.benchmark_status.get().startswith("Benchmark results:"):
-                        self.benchmark_status.set("Benchmark completed; no aggregate report was received.")
+                    self._benchmark_done(data)
                 elif kind=="benchmark_stop":
                     success,detail=data
                     if not success:self.benchmark_status.set("Benchmark stop not verified: "+detail)
@@ -1518,7 +1586,7 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
             done=self.process.poll()
             if done is not None:
                 self._finish_search_worker(self.process,done)
-        self.after(110,self._poll)
+        self._schedule_ui_timer(110,self._poll)
 
     def _line(self,line):
         self._append_log_line(line)
@@ -1527,7 +1595,9 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
         if (self.stop_requested and (self._hardstop_pending or self._stop_verification_failed or self.process is not None)
                 and not line.startswith("STAGE COUNTERS:")):
             return
-        if line.startswith("PREFLIGHT DISCOVERY:"):
+        if line.startswith("Folder LRC coverage:"):
+            self.progress_text.set(line)
+        elif line.startswith("PREFLIGHT DISCOVERY:"):
             self.phase.set("Preflight: scanning filenames and existing lyrics")
             self.progress_text.set(line)
         elif line.startswith("PREFLIGHT ENUMERATION:"):
@@ -1703,7 +1773,8 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
         for index,item in enumerate(shown):
             key=str(index)
             self.review_rows[key]=item
-            kind="Primary" if item["index"]==1 else "Alternative"
+            kind=("Protected" if item.get("protected") else
+                  "Primary" if item["index"]==1 else "Alternative")
             status=candidate_status(item)
             self.review_tree.insert("","end",iid=key,
                      values=(item["mp3"].name,item["path"].name,self._tr(kind),
@@ -1736,7 +1807,7 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
 
     def _review_select_alternatives(self):
         if self.review_bulk_running:return
-        ids=[key for key,item in self.review_rows.items() if item["index"]>=2]
+        ids=[key for key,item in self.review_rows.items() if item["index"]>=2 and not item.get("protected")]
         self.review_tree.selection_set(ids)
 
     def _selection(self):
@@ -1750,7 +1821,9 @@ class ControlCenter(V290Mixin,V245Mixin,tk.Tk):
         self.review_visible_count.set(f"Visible: {len(self.review_rows)}  |  Selected: {count}")
         item=self._selection()
         value=""
-        if item:
+        if item and item.get("protected"):
+            value=self._tr("Protected primary LRC or symbolic link")
+        elif item:
             try:value=preview_candidate(item["path"])
             except (OSError,ValueError) as error:value="Preview unavailable: "+str(error)
         self.candidate_text.configure(state="normal")

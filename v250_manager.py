@@ -18,6 +18,7 @@ import secrets
 import tempfile
 import time
 from pathlib import Path
+from sidecar_ownership import protected
 from typing import Iterable
 
 SCHEMA = 1
@@ -135,6 +136,7 @@ def session_entries(session_id, *, expected_root=None, appdata=None):
         if rel in undone:reason='Previously undone'
         elif (Path(rel).is_absolute() or '..' in Path(rel).parts or
               path.suffix.casefold()!='.lrc' or path.is_symlink()):reason='Unsafe path'
+        elif CANDIDATE_RE.fullmatch(path.name) and protected(path):reason='Protected primary LRC'
         elif not path.is_file():reason='Already missing'
         else:
             try:
@@ -183,6 +185,7 @@ def undo_session(session_id, *, expected_root, appdata=None):
         try:
             stat=path.stat()
             safe=(recorded is not None and not path.is_symlink() and
+                  not (CANDIDATE_RE.fullmatch(path.name) and protected(path)) and
                   _inside(path.resolve(strict=True),root) and
                   stat.st_size==recorded.get('size') and
                   stat.st_mtime_ns==recorded.get('mtime_ns') and

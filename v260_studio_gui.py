@@ -96,7 +96,7 @@ class V260StudioMixin:
         ttk.Label(area, textvariable=self.studio_status, wraplength=930).pack(anchor="w", pady=(3, 5))
         ttk.Button(area, text="Save NEW UNVERIFIED candidate (keep all originals)",
                    command=self._studio_save).pack(fill="x", pady=3)
-        self.after(150, self._studio_tick)
+        self._schedule_ui_timer(150, self._studio_tick)
 
     def _studio_will_replace(self):
         if self.studio_doc is not None and not self._studio_saved:
@@ -318,7 +318,7 @@ class V260StudioMixin:
                     if idx is not None:
                         self.studio_tree.item(str(idx), tags=("playing",))
                     self._studio_active = idx
-            self.after(150, self._studio_tick)
+            self._schedule_ui_timer(150, self._studio_tick)
         except tk.TclError:
             return
 

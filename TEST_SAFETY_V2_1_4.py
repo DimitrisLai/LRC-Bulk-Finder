@@ -14,6 +14,8 @@ LRC='[00:00.20] Start\n[01:13.00] Middle\n[03:15.00] End\n'
 
 class SafetyTests(unittest.TestCase):
     def setUp(self):
+        # A previous module may have enabled optional metadata. This suite is offline.
+        app.MB_ENABLED=False
         app.blocked.clear();app.errors.clear();app.GREEK_MODE=False
         app.ACTIVE_PROVIDERS=None;app.HISTORY_ENABLED=False
         app.HISTORY_CACHE.clear();app.HISTORY_PATH=None
@@ -55,8 +57,10 @@ class SafetyTests(unittest.TestCase):
             self.assertFalse(track.with_suffix('.lrc').exists())
             self.assertEqual(track.read_bytes(),b'KEEP AUDIO')
     def test_syncedlyrics_never_auto_saves_unverified(self):
-        with mock.patch.object(app.syncedlyrics,'search',return_value=LRC), mock.patch.object(app,'wait_for'):
-            hit=app.provider_syncedlyrics('NetEase','Song','Artist','',200,app.CandidateReview())
+        with mock.patch.object(app,'_library_lookup',return_value=LRC), mock.patch.object(app,'wait_for'):
+            review=app.CandidateReview()
+            hit=app.provider_syncedlyrics('NetEase','Song','Artist','',200,review)
+            self.assertTrue(review.items)
         self.assertIsNone(hit)
     def test_better_provider_never_auto_saves_unverified(self):
         review=app.CandidateReview()

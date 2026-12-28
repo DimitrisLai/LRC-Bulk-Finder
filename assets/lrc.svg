@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="LRC Bulk Finder">
+  <rect x="4" y="4" width="248" height="248" rx="56" fill="#122843"/>
+  <path fill="#52e8cb" d="M88 81h17v44H88zM120 59h17v88h-17zM152 73h17v60h-17z"/>
+  <path fill="#f3f8ff" d="M46 51h31v17H63v70h14v17H46zM180 51h31v104h-31v-17h14V68h-14zM46 177h165v17H46z"/>
+</svg>

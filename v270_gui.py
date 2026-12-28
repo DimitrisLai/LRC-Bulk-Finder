@@ -130,7 +130,7 @@ class V270Mixin(V260StudioMixin):
                          values=KEY_CHOICES).pack(side="left", padx=3)
         ttk.Button(key_frame, text="Apply shortcuts", command=self._v270_apply_keys).pack(side="left", padx=8)
         self._v270_apply_keys(save=False)
-        self.after(125, self._v270_wave_poll)
+        self._schedule_ui_timer(125, self._v270_wave_poll)
 
     def _v270_key_file(self):
         root = Path(os.environ.get("APPDATA") or Path.home() / ".config")
@@ -430,7 +430,7 @@ class V270Mixin(V260StudioMixin):
             pass
         try:
             if self.winfo_exists():
-                self.after(125, self._v270_wave_poll)
+                self._schedule_ui_timer(125, self._v270_wave_poll)
         except tk.TclError:
             pass
 

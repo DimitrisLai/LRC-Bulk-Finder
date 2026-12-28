@@ -231,7 +231,7 @@ def scan_index(folder,*,recursive=True,deep=False,cancel=None,progress=None,db_p
                     if Path(n).suffix.casefold() in AUDIO_EXTENSIONS
                     and (folder_path/n).is_file() and not (folder_path/n).is_symlink()]
             stems=Counter(p.stem.casefold() for p in tracks)
-            candidate_names=[n for n in names if n.lower().endswith(".lrc")]
+            candidate_names=[n for n in names if n.lower().endswith(".lrc") and Path(n).stem.casefold() not in stems]
             for audio in tracks:
                 if stop.is_set():raise ScanCancelled("Library scan safely cancelled")
                 total+=1

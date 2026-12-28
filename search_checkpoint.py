@@ -2,7 +2,7 @@
 
 Only local metadata/diagnostics; no lyrics, audio or ID3 bytes are changed.
 A partial final JSONL line is ignored, and all entries require unchanged
-song size + nanosecond modification time and identical search configuration.
+file identity, size, timestamps and identical search configuration.
 """
 from __future__ import annotations
 import hashlib
@@ -12,6 +12,15 @@ import os
 import uuid
 from pathlib import Path
 from startup_io import read_jsonl_snapshot, StartupBudgetExceeded
+
+
+SCHEMA = 2
+
+
+def file_stamp(stat):
+    """Match the metadata index identity in addition to size and mtime."""
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
 
 
 def checkpoint_signature(version, settings, config_files=(), snapshot=None):
@@ -27,7 +36,7 @@ def checkpoint_signature(version, settings, config_files=(), snapshot=None):
         db=Path(snapshot)
         try:
             info=db.stat()
-            dbinfo=(str(db.resolve()), info.st_size, info.st_mtime_ns)
+            dbinfo=(str(db.resolve()), file_stamp(info))
         except OSError:
             dbinfo=(str(db), 'missing')
     source=json.dumps([version,settings,inputs,dbinfo],
@@ -41,11 +50,12 @@ class SearchCheckpoint:
         self.path=Path(folder)/('LRC_Run_Checkpoint_v'+version.replace('.','_')+'.jsonl')
         self.signature=signature
         self.run_id=uuid.uuid4().hex  # stable on restart; new after journal reset
+        self.attempt_id=uuid.uuid4().hex  # never mix retry chains across launches
         self.entries={}
         self.loaded=0
         self.invalid_lines=0
         def consume(data,record):
-            if record.get('signature')!=signature or record.get('schema')!=1:
+            if record.get('signature')!=signature or record.get('schema')!=SCHEMA:
                 return
             path=record['path']
             stage=record['round']
@@ -88,12 +98,25 @@ class SearchCheckpoint:
         if record is None:return None
         try:
             stat=path.stat()
-            if (record.get('file_size')!=stat.st_size or
-                    record.get('file_mtime_ns')!=stat.st_mtime_ns):
+            # Leave old entries on disk but never replay unidentifiable files.
+            if (not stat.st_ino or record.get('file_stamp')!=list(file_stamp(stat)) or
+                    record.get('file_size')!=stat.st_size or record.get('file_mtime_ns')!=stat.st_mtime_ns):
                 return None
             if record.get('status') in ('SAVED','EXISTS') and not path.with_suffix('.lrc').is_file():
                 return None
-            if record.get('status') in ('INTERRUPTED','SERVER_ERROR','DEFERRED_RATE_LIMIT'):
+            # A failed, skipped or rate-limited provider can recover on a later
+            # search. Its partial result is never a completed stage.
+            if record.get('metadata_deferred'):return None
+            if record.get('status')=='TIMEOUT':
+                # Only replay a timeout as a link to a completed retry from
+                # that same execution. Never replay a final failed attempt.
+                if stage>=3 or not record.get('retry_targets') or not record.get('attempt_id'):
+                    return None
+                after=self.get(path,stage+1)
+                if after is None or after.get('attempt_id')!=record['attempt_id']:
+                    return None
+            if record.get('status') in ('INTERRUPTED','SERVER_ERROR','DEFERRED_RATE_LIMIT',
+                                        'NOT_FOUND_PARTIAL','REVIEW_PARTIAL'):
                 return None
         except OSError:
             return None
@@ -132,23 +155,22 @@ class SearchCheckpoint:
                 stream.write(b"\n")
 
     def save(self, song, stage, status, detail, retry_targets, reviewed,
-             row, review_rows, provider_rows, http_rows, *, expected_stamp=None):
+             row, review_rows, provider_rows, http_rows, *, expected_stamp=None, metadata_deferred=False):
         try:
             path=Path(song).resolve()
             stat=path.stat()
         except OSError as error:
             print('WARNING: cannot checkpoint unavailable audio:',error)
             return False
-        if expected_stamp is not None and expected_stamp!=(
-                stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns):
+        if expected_stamp is not None and expected_stamp!=file_stamp(stat):
             print('WARNING: skipping checkpoint for changed audio:',path)
             return False
         record={
-            'schema':1,'signature':self.signature,'run_id':self.run_id,
+            'schema':SCHEMA,'file_stamp':list(file_stamp(stat)),'signature':self.signature,'run_id':self.run_id,'attempt_id':self.attempt_id,
             'path':str(path),
             'round':int(stage),'file_size':stat.st_size,
             'file_mtime_ns':stat.st_mtime_ns,
-            'status':status,'detail':detail,
+            'status':status,'detail':detail,'metadata_deferred':bool(metadata_deferred),
             'retry_targets':sorted(retry_targets),'reviewed':bool(reviewed),
             'row':row,'review_rows':review_rows,
             'provider_rows':provider_rows,'http_rows':http_rows,

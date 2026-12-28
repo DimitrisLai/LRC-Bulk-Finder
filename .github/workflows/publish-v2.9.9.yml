@@ -3,7 +3,7 @@ name: Build and publish LRC Bulk Finder v2.9.9 Candidate Progress and Recycle Bi
 
 on:
   push:
-    branches: [feature/candidate-progress-recycle-v299, main]
+    branches: [feature/candidate-progress-recycle-v299]
     paths:
       - '.github/workflows/publish-v2.9.9.yml'
       - 'TEST_V291_STARTUP.py'
@@ -241,7 +241,7 @@ jobs:
           retention-days: 14
 
   publish:
-    if: github.ref == 'refs/heads/main' && github.repository == 'DimitrisLai/LRC-Bulk-Finder'
+    if: false  # Published historical version. Never replace the v2.9.9 assets.
     needs: windows-package
     runs-on: ubuntu-latest
     timeout-minutes: 10

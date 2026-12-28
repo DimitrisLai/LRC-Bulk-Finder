@@ -1174,6 +1174,14 @@ _PROVIDER_INTELLIGENCE_EL={
     "Provider Benchmark — read-only music test":"Benchmark παρόχων — δοκιμή μόνο για ανάγνωση",
     "Sample size":"Μέγεθος δείγματος",
     "Test My Providers":"Δοκιμή των παρόχων μου",
+    "Run a LIVE online test of up to {songs} songs with {sources} providers?":"Να ξεκινήσει διαδικτυακή δοκιμή για έως {songs} τραγούδια με {sources} παρόχους;",
+    "This sends real requests and may take several minutes. Your music folder stays unchanged. The aggregate CSV and provider cooldowns are stored in application data.":"Η δοκιμή στέλνει πραγματικά αιτήματα και ενδέχεται να διαρκέσει μερικά λεπτά. Ο φάκελος μουσικής παραμένει ανέπαφος. Το συγκεντρωτικό CSV και οι χρόνοι αναμονής των παρόχων αποθηκεύονται στα δεδομένα της εφαρμογής.",
+    "Testing providers. Your music folder stays unchanged.":"Δοκιμή παρόχων σε εξέλιξη. Ο φάκελος μουσικής παραμένει ανέπαφος.",
+    "No eligible songs with title and artist. Choose a folder with readable audio and check the tags or Artist - Title filenames.":"Δεν βρέθηκε αναγνώσιμο τραγούδι με τίτλο και καλλιτέχνη. Επιλέξτε άλλον φάκελο ή ελέγξτε τις ετικέτες και τα ονόματα αρχείων (Καλλιτέχνης - Τίτλος).",
+    "Provider test stopped.":"Η δοκιμή παρόχων διακόπηκε.",
+    "Partial report: ":"Μερική αναφορά: ",
+    "Provider test failed (exit {code}). See the progress log.":"Η δοκιμή παρόχων απέτυχε (κωδικός {code}). Δείτε το αρχείο καταγραφής στην καρτέλα προόδου.",
+    "Provider test finished without a report.":"Η δοκιμή παρόχων ολοκληρώθηκε χωρίς αναφορά.",
     "Stop benchmark":"Διακοπή benchmark",
     "No benchmark running. Select a music folder, tier and sources in Saved searches.":"Δεν εκτελείται benchmark. Επιλέξτε φάκελο, επίπεδο και πηγές στις Αποθηκευμένες αναζητήσεις.",
     "Provider health — current run":"Κατάσταση παρόχων — τρέχουσα αναζήτηση",
@@ -1261,3 +1269,15 @@ UI_EL.update({
     "Stopped by user; observed worker tree verified stopped; completed checkpoints preserved":"Διακόπηκε από τον χρήστη· επαληθεύτηκε ο τερματισμός των παρατηρημένων διεργασιών· διατηρήθηκαν τα ολοκληρωμένα σημεία ελέγχου",
     "Worker tree shutdown is not verified. Retry STOP before closing the Control Center.":"Ο τερματισμός των διεργασιών δεν έχει επαληθευτεί. Δοκιμάστε ξανά τη διακοπή πριν κλείσετε το Control Center.",
 })
+
+UI_EL.update({
+    "Folder LRC coverage: {covered}/{total} ({percent}) | Existing: {existing} | New: {saved}":
+        "Κάλυψη LRC φακέλου: {covered}/{total} ({percent}) | Υπάρχοντα: {existing} | Νέα: {saved}",
+})
+
+UI_EL.update({
+    'Worker stopped unexpectedly (exit {code}); see log. Completed tracks are retained; unfinished songs can be retried.':
+        'Η αναζήτηση διακόπηκε απροσδόκητα (κωδικός {code}). Δείτε το αρχείο καταγραφής. Οι ολοκληρωμένες αναζητήσεις διατηρήθηκαν. Μπορείτε να ξαναδοκιμάσετε τα υπόλοιπα τραγούδια.',
+    'Protected primary LRC or symbolic link': 'Προστατευμένο κύριο LRC ή συμβολικός σύνδεσμος',
+})
+UI_EL['Protected'] = 'Προστατευμένο'

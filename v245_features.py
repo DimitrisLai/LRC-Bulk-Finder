@@ -4,6 +4,7 @@ All library inspection is read-only. Corrected LRCs are *unverified candidates*
 written exclusively with 'x'; existing source LRCs and audio are never modified.
 """
 from __future__ import annotations
+from collections import Counter
 import csv
 import json
 import math
@@ -12,11 +13,13 @@ import platform
 import re
 import sys
 import urllib.request
+from sidecar_ownership import SidecarSpace
+from review_candidates_gui import list_review_candidates
 from pathlib import Path
 
 AUDIO_EXTS = frozenset(('.mp3', '.flac', '.m4a', '.mp4', '.ogg', '.opus', '.wav'))
-VERSION = '2.9.9'
-DISPLAY_VERSION = '3.0.0 RC2'
+VERSION = '3.0.0'
+DISPLAY_VERSION = VERSION
 MAX_TRACKS = 100_000
 MAX_LRC_BYTES = 150_000
 STAMP = re.compile(r'\[(\d{1,4}):([0-5]\d)\.(\d{2,3})\]')
@@ -44,17 +47,23 @@ def scan_library(folder, recursive=True, limit=MAX_TRACKS):
                 yield Path(base) / name
     paths = audio_paths()
     rows = []
+    counted_folder = None
     for p in paths:
         if p.is_symlink() or p.suffix.casefold() not in AUDIO_EXTS or not p.is_file():
             continue
         if len(rows) >= limit:
             raise ValueError('Library exceeds the 100,000-track dashboard limit; select a smaller folder')
         lrc = p.with_suffix('.lrc')
-        candidate = p.with_suffix('.candidate.lrc')
-        candidates = [candidate] if candidate.is_file() and not candidate.is_symlink() else []
-        candidates += sorted(x for x in p.parent.glob(p.stem + '.candidate.*.lrc')
-                             if x.is_file() and not x.is_symlink()
-                             and re.fullmatch(r'\.candidate\.\d+\.lrc', x.name[len(p.stem):]))
+        # Match the review panel's actual file ownership rules once per
+        # directory. A song title such as "[Alpha Remix]" is a literal stem,
+        # never a glob. Protected primaries and links are not alternatives.
+        if counted_folder != p.parent:
+            candidate_counts = Counter(
+                item['mp3'] for item in list_review_candidates(p.parent, recursive=False)
+                if item['has_mp3'] and not item['protected'] and not item['ambiguous']
+            )
+            counted_folder = p.parent
+        candidates = candidate_counts[p]
         same_stem = [p.with_suffix(ext) for ext in AUDIO_EXTS
                      if ext != p.suffix.casefold() and p.with_suffix(ext).exists()]
         if same_stem:
@@ -66,7 +75,7 @@ def scan_library(folder, recursive=True, limit=MAX_TRACKS):
         else:
             status = 'Missing LRC'
         rows.append({'path': str(p), 'name': p.name, 'folder': str(p.parent),
-                     'status': status, 'candidates': len(candidates)})
+                     'status': status, 'candidates': candidates})
     rows.sort(key=lambda r: r['path'].casefold())
     return rows
 
@@ -106,7 +115,7 @@ def check_github_update(current=DISPLAY_VERSION, opener=None):
         raise ValueError('Current application version is invalid')
     url = 'https://api.github.com/repos/DimitrisLai/LRC-Bulk-Finder/releases/latest'
     req = urllib.request.Request(url, headers={'Accept': 'application/vnd.github+json',
-                                                 'User-Agent': 'LRC-Bulk-Finder-update-check/2.7.0'})
+                                                 'User-Agent': f'LRC-Bulk-Finder-update-check/{DISPLAY_VERSION}'})
     fetch = opener or urllib.request.urlopen
     with fetch(req, timeout=7) as response:
         raw = response.read(64_001)
@@ -196,6 +205,9 @@ def save_shifted_candidate(audio_file, original_lrc, shifted_text):
     permitted = {audio.with_suffix('.lrc').name, audio.with_suffix('.candidate.lrc').name}
     if not (src.name in permitted or re.fullmatch(re.escape(audio.stem) + r'\.candidate\.\d+\.lrc', src.name)):
         raise ValueError('Selected LRC does not belong to that audio track')
+    space = SidecarSpace(audio.parent)
+    if src != audio.with_suffix('.lrc') and space.reserved(src):
+        raise ValueError('This LRC belongs to another audio file')
     if not shifted_text.startswith('[00:00.00] candidate\n'):
         raise ValueError('Unverified candidate marker must be the first line')
     if len(shifted_text.encode('utf-8')) > MAX_LRC_BYTES:
@@ -208,6 +220,7 @@ def save_shifted_candidate(audio_file, original_lrc, shifted_text):
     base = audio.with_suffix('.candidate.lrc')
     candidates = [base] + [audio.with_suffix(f'.candidate.{n}.lrc') for n in range(2, 1000)]
     for dest in candidates:
+        if space.occupied(dest):continue
         try:
             with dest.open('x', encoding='utf-8', newline='\n') as f:
                 f.write(shifted_text)

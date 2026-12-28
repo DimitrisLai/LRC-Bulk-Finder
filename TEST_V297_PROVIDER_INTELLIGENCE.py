@@ -9,11 +9,12 @@ import json
 import os
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from unittest import mock
 
 from v297_provider_intelligence import (ALL_SOURCES,benchmark,classification,
-    report_csv,validate_exclusions,effective_sources)
+    report_csv,validate_exclusions,effective_sources,select_sample)
 from v296_provider_tiers import PACKS
 from search_profiles import DEFAULT,validate_profile,save_profiles,load_profiles,PROVIDER_FULL
 
@@ -74,6 +75,24 @@ class BenchmarkTests(unittest.TestCase):
         self.audio=self.root/"Original & untouched.mp3"
         self.audio.write_bytes(b"this is just a dummy test fixture")
         self.info=lambda path:("Test Song","Test Artist","Test Album",185.0)
+
+    def test_sample_skips_unreadable_mp3_and_keeps_the_next_valid_song(self):
+        song=self.root/"Tester - Hello.wav"
+        with wave.open(str(song),"wb") as stream:
+            stream.setparams((1,1,8000,0,"NONE","uncompressed"))
+            stream.writeframes(bytes(8000))
+        originals={f:f.read_bytes() for f in (self.audio,song)}
+        sample=select_sample(self.root,1,files=[self.audio,song])
+        self.assertEqual(len(sample),1)
+        self.assertEqual(sample[0][:3],(song,"Hello","Tester"))
+        self.assertEqual({f:f.read_bytes() for f in self.root.iterdir()},originals)
+
+    def test_only_damaged_audio_reports_no_eligible_songs_before_network(self):
+        runner=mock.Mock(side_effect=AssertionError("unexpected provider call"))
+        with self.assertRaisesRegex(ValueError,"No eligible songs"):
+            benchmark(self.root,"1","fast",[],limit=5,runner=runner)
+        runner.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()),[self.audio])
 
     def test_benchmark_reports_unique_contributions_without_writing_lyrics(self):
         import LRC_Bulk_Finder as engine

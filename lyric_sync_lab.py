@@ -5,6 +5,7 @@ This is NOT audio alignment, AI transcription or validated synchronization.
 """
 from __future__ import annotations
 import re
+from sidecar_ownership import SidecarSpace
 from pathlib import Path
 from incremental_library import AUDIO_EXTENSIONS
 
@@ -63,10 +64,11 @@ def candidate_output_path(audio_file):
     if p.with_suffix(".lrc").exists():
         raise FileExistsError("Existing .lrc is protected")
     base=p.with_suffix(".candidate.lrc")
-    if not base.exists():return base
+    space=SidecarSpace(p.parent)
+    if not space.occupied(base):return base
     for n in range(2,1000):
         dest=p.with_suffix(f".candidate.{n}.lrc")
-        if not dest.exists():return dest
+        if not space.occupied(dest):return dest
     raise FileExistsError("Too many candidates")
 
 def save_unverified_draft(audio_file,text,lines,times):

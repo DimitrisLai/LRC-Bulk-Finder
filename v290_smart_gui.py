@@ -32,7 +32,7 @@ class V290Mixin(V280Mixin):
         self._v290_status=tk.StringVar(value="Choose a folder and run a safe, read-only music inventory.")
         self._v290_summary=tk.StringVar(value="No scan yet")
         self._v290_build()
-        self.after(150,self._v290_poll)
+        self._schedule_ui_timer(150,self._v290_poll)
         return result
 
     def _v290_build(self):
@@ -138,7 +138,7 @@ class V290Mixin(V280Mixin):
         except queue.Empty:pass
         try:
             if self.winfo_exists():
-                self.after(150,self._v290_poll)
+                self._schedule_ui_timer(150,self._v290_poll)
         except tk.TclError:pass
 
     def _v290_reset_page(self):

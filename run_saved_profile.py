@@ -126,11 +126,11 @@ def main(argv=None):
             from v297_provider_intelligence import benchmark
             if not args.benchmark_folder:
                 raise ValueError("Benchmark needs a folder")
-            benchmark(args.benchmark_folder,args.benchmark_pack,args.benchmark_mode,
+            _,_,stopped=benchmark(args.benchmark_folder,args.benchmark_pack,args.benchmark_mode,
                       [v.strip() for v in args.benchmark_excluded.split(",") if v.strip()],
                       args.benchmark_sample,not args.benchmark_nonrecursive,
                       experimental_simpmusic=args.benchmark_experimental_simpmusic)
-            return 0
+            return 130 if stopped else 0
         except KeyboardInterrupt:
             print("BENCHMARK INTERRUPTED: no audio or lyric files changed.",flush=True)
             return 130

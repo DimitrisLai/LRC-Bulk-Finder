@@ -1,0 +1,34 @@
+name: Report a problem / Αναφορά προβλήματος
+description: Help us reproduce a problem in LRC Bulk Finder.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report will be public. Omit private paths, identifying metadata, credentials, lyrics and audio. For security concerns, see [SECURITY.md](https://github.com/DimitrisLai/LRC-Bulk-Finder/blob/main/SECURITY.md).
+        Η αναφορά θα είναι δημόσια. Αφαίρεσε προσωπικά στοιχεία, διαδρομές, κωδικούς, στίχους και αρχεία ήχου.
+  - type: input
+    id: version
+    attributes:
+      label: App and Windows versions / Εκδόσεις εφαρμογής και Windows
+      placeholder: LRC Bulk Finder 3.0.0, Windows 11 x64
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps and search mode / Βήματα και τρόπος αναζήτησης
+      description: Include the search mode and selected providers if applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual result / Αναμενόμενο και πραγματικό αποτέλεσμα
+    validations:
+      required: true
+  - type: textarea
+    id: message
+    attributes:
+      label: Short error message without personal data / Μήνυμα χωρίς προσωπικά στοιχεία
+      render: text

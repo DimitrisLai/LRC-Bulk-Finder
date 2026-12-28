@@ -440,7 +440,7 @@ class V280Mixin(V270Mixin):
                                text=str(self._v280_count_remaining))
                 self._v280_canvas.itemconfigure(self._v280_canvas_next,text="Get ready...")
             except tk.TclError:pass
-        self.after(1000,lambda:self._v280_advance_count(token,audio))
+        self._schedule_ui_timer(1000,self._v280_advance_count,token,audio)
 
     def _v280_advance_count(self,token,audio):
         if token!=self._v280_count_id or audio!=self.studio_audio.get():return

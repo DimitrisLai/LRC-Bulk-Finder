@@ -1,6 +1,6 @@
 # Security and data safety
 
-**LRC Bulk Finder** searches for synchronized lyrics and optionally reads a large, locally installed LRCLIB SQLite database. It is released as a **Public Beta**.
+**LRC Bulk Finder** searches for synchronized lyrics and optionally reads a large, locally installed LRCLIB SQLite database.
 
 ## Understand what it accesses
 
@@ -16,7 +16,7 @@ If GitHub offers **private vulnerability reporting** for this repository, use th
 
 Otherwise, open a [GitHub Issue](https://github.com/DimitrisLai/LRC-Bulk-Finder/issues) **only if you can explain the problem without revealing an exploitable secret or private data**. Do not publish passwords, access tokens, private paths, personally identifying song inventories, or vulnerable-system details. Never submit real media files or full lyrics.
 
-No specific response or patch timeline is guaranteed by this volunteer-maintained Public Beta project.
+No specific response or patch timeline is guaranteed by this volunteer-maintained project.
 
 ## Safe installation
 

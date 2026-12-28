@@ -4,6 +4,7 @@ Nothing in this module modifies original audio, ID3, primary LRC, candidates or
 search journal entries. Caller must make an explicit user-confirmed export.
 """
 from __future__ import annotations
+from sidecar_ownership import SidecarSpace
 from pathlib import Path
 from v260_studio import LyricLine, MAX_LRC_BYTES, MAX_SECONDS, _validate_audio
 import hashlib
@@ -86,8 +87,10 @@ def render_export(lines, profile):
 def export_candidate(audio, lines, profile="Standard 2 decimals"):
     p = _validate_audio(audio)
     payload = render_export(lines, profile)  # all validation before filesystem writes
+    space = SidecarSpace(p.parent)
     for n in range(1, 1001):
         target = p.with_suffix(".candidate.lrc" if n == 1 else f".candidate.{n}.lrc")
+        if space.occupied(target):continue
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW

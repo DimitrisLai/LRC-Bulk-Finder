@@ -7,6 +7,7 @@ opened for writing. No online lookup or automatic lyric verification occurs.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from sidecar_ownership import SidecarSpace
 from pathlib import Path
 import math
 import os
@@ -234,9 +235,11 @@ def save_candidate(audio_file: str | Path, lines: list[LyricLine]) -> Path:
     """Exclusive creation only, even when the original audio.lrc already exists."""
     p = _validate_audio(audio_file)
     data = render_candidate(lines).encode("utf-8")
+    space = SidecarSpace(p.parent)
     for n in range(1, 1001):
         label = ".candidate.lrc" if n == 1 else f".candidate.{n}.lrc"
         target = p.with_suffix(label)
+        if space.occupied(target):continue
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW

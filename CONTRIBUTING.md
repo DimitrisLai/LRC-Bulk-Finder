@@ -2,7 +2,7 @@
 
 Thank you for helping improve **LRC Bulk Finder**, created by Dimitris L.
 
-This is a Windows-oriented Python tool for finding synchronized `.lrc` lyrics, with strict safeguards for artist, title, recording version, and duration. The project is published as a **Public Beta**.
+This is a Windows-oriented Python tool for finding synchronized `.lrc` lyrics, with strict safeguards for artist, title, recording version, and duration.
 
 ## How to help
 

@@ -24,14 +24,6 @@ from v260_studio import read_lyric_text
 
 
 class V245Mixin(V250Mixin):
-    def destroy(self):
-        token=getattr(self,'_v245_after',None)
-        if token is not None:
-            try:self.after_cancel(token)
-            except tk.TclError:pass
-            self._v245_after=None
-        return super().destroy()
-
     def _build_quick_search(self):
         area = self.quick_tab
         ttk.Label(area, text='Quick Search — get started in three steps',
@@ -73,7 +65,7 @@ class V245Mixin(V250Mixin):
             command=self._open_update_page, state='disabled')
         self.update_open_button.pack(anchor='w')
         self._v245_queue=queue.Queue()
-        self._v245_after=self.after(150, self._poll_v245)
+        self._schedule_ui_timer(150, self._poll_v245)
 
     def _quick_start(self):
         folder=self.folder.get().strip()
@@ -118,7 +110,7 @@ class V245Mixin(V250Mixin):
                         self._dashboard_filter()
         except queue.Empty:pass
         try:
-            if self.winfo_exists():self._v245_after=self.after(160,self._poll_v245)
+            if self.winfo_exists():self._schedule_ui_timer(160,self._poll_v245)
         except tk.TclError:pass
 
     def _check_update(self):

@@ -8,7 +8,7 @@ from pathlib import Path
 
 class StageCounters:
     SKIPPED_STATUSES = frozenset({'NO_METADATA', 'LIVE_SKIPPED', 'SKIPPED', 'UNSEARCHABLE', 'AMBIGUOUS'})
-    MISS_STATUSES = frozenset({'NO_MATCH', 'NOT_FOUND', 'NOT_FOUND_PARTIAL', 'REVIEW_PARTIAL'})
+    MISS_STATUSES = frozenset({'NO_MATCH', 'NOT_FOUND'})
 
     def __init__(self):
         self.total_found = set()

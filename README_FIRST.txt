@@ -1,22 +1,34 @@
-LRC BULK FINDER v2.4.3 — START HERE
-Created by Dimitris L. | Windows | Public Beta
+LRC Bulk Finder 3.0.0 Final   /   Windows x64
+Dimitris L.   •   English / Ελληνικά
 
-Which package do I need?
-- Standalone GUI ZIP: no Python installation for normal searches. Extract everything, keep both EXEs side by side, run LRC_Control_Center.exe.
-- Complete Python/CMD ZIP: install Python 3.10+ if needed, extract everything, double-click OPEN_CONTROL_CENTER.cmd for the graphical Control Center or START_HERE.cmd for the classic five-option menu. Use this edition for optional local Greek AI.
+1. Extract the complete ZIP into a new folder. Keep its files together.
+2. Open LRC_Control_Center.exe. The app starts the worker automatically.
+3. In Saved searches, choose a copy of a small music folder and a limit of 20.
+   Choose 1 for online search, 4 for offline only, or 5 for offline first.
+   The offline modes need your own LRCLIB snapshot. Greek_Lexicon.sqlite3
+   is a dictionary for Greek names and words, not the lyrics database.
+4. Save the profile and start. Existing Song.lrc files are skipped.
+   Use Candidate review to check alternatives before approving a match.
+5. To interrupt a scan, choose STOP SEARCH and wait for confirmation.
+   Start the same profile to continue. Keep a backup of your collection.
 
-YOUR FIRST SEARCH
-1. Open Saved searches.
-2. Choose the music folder. Select your existing large LRCLIB SQLite only if you already have it. Do NOT confuse it with the small Greek_Lexicon.sqlite3.
-3. Without a large SQLite snapshot, choose Search action 1; with it, action 5 is offline-first, and action 4 is fully offline.
-4. Choose 20 as Number of songs. Leave EXPERIMENTAL SimpMusic unchecked for the first run.
-5. Save a named profile and click Save profile and START SEARCH.
-6. Inspect new Song.lrc files, Song.candidate.lrc candidates, and the reports generated inside the music folder.
-7. Open Candidate review for uncertain matches. Never approve an unknown remix/version blindly.
+1. Κάνε εξαγωγή ολόκληρου του ZIP σε νέο φάκελο και κράτησε τα αρχεία μαζί.
+2. Άνοιξε το LRC_Control_Center.exe. Η εφαρμογή καλεί μόνη της το δεύτερο EXE.
+3. Στις αποθηκευμένες αναζητήσεις διάλεξε αντίγραφο ενός μικρού φακέλου
+   μουσικής και όριο 20 τραγουδιών. Επίλεξε 1 για online αναζήτηση,
+   4 για αναζήτηση μόνο τοπικά ή 5 για αναζήτηση πρώτα τοπικά.
+   Για τις τοπικές αναζητήσεις χρειάζεσαι δική σου βάση LRCLIB.
+   Το Greek_Lexicon.sqlite3 είναι λεξικό ελληνικών ονομάτων και λέξεων.
+4. Αποθήκευσε το προφίλ και ξεκίνησε. Η κανονική σάρωση προσπερνά τα
+   τραγούδια με ομώνυμο LRC. Έλεγξε τις εναλλακτικές πριν τις εγκρίνεις.
+5. Για διακοπή πάτησε STOP SEARCH και περίμενε την επιβεβαίωση. Ξεκίνησε
+   ξανά με το ίδιο προφίλ για να συνεχίσεις. Κράτησε αντίγραφα ασφαλείας.
 
-LIVE PROGRESS: Four counters reset with each stage (found, candidates, not found, skipped/no metadata); two cumulative totals remain (verified found, candidate found).
-STOP is an immediate hard stop: completed checkpoints survive; unfinished song and final reports may not. Use Resume previous search once the earlier worker has stopped. If STOP NOT FULLY VERIFIED appears, check Windows Task Manager first.
-PROVIDER HEALTH: Shows observed provider states, last successful HTTP responses, and actual verified sidecar writes. HTTP 200 does not prove a correct lyric.
-MANUAL: LRC_Bulk_Finder_v2_4_3_Complete_User_Manual_EN.pdf (also separately available on GitHub).
+Help and problem reports / Βοήθεια και αναφορά προβλημάτων
+https://github.com/DimitrisLai/LRC-Bulk-Finder#support
 
-Original audio/tags are read only; existing .lrc files are protected. The large LRCLIB SQLite database and optional heavy Greek AI model are not bundled in the program ZIP.
+Include the app version, Windows version, steps and a short error message.
+Μην περιλάβεις προσωπικές διαδρομές, κωδικούς, τραγούδια ή στίχους.
+
+Source checkout only
+See README.md for development dependencies and build commands.

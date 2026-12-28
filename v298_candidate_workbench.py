@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
+from sidecar_ownership import protected
 from review_candidates_gui import candidate_index, explicitly_promote
 
 
@@ -18,6 +19,8 @@ ORDER=("track","candidate","kind","status","number","folder")
 
 
 def status_for(item):
+    if item.get("protected"):
+        return "Protected primary LRC or symbolic link"
     if not item["has_mp3"]:
         return "Missing / ambiguous audio"
     if item["has_lrc"]:
@@ -28,7 +31,7 @@ def status_for(item):
 
 
 def can_promote(item):
-    return (item["index"]==1 and item["has_mp3"] and
+    return (not item.get("protected") and item["index"]==1 and item["has_mp3"] and
             not item["has_lrc"] and item["path"].is_file())
 
 
@@ -131,7 +134,7 @@ def bulk_promote(paths,root,recursive=True,*,approved=False,report=None,stop=Non
 def selected_alternative_paths(items):
     """Keep only numbered .candidate.N.lrc rows from explicit selection."""
     return [item["path"] for item in items
-            if item["index"]>=2 and candidate_index(item["path"])>=2]
+            if not item.get("protected") and item["index"]>=2 and (candidate_index(item["path"]) or 0)>=2]
 
 
 def bulk_recycle_alternatives(paths, root, recursive=True, *,
@@ -174,11 +177,11 @@ def bulk_recycle_alternatives(paths, root, recursive=True, *,
         # Revalidate every path just before the system recycle action.
         try:
             resolved=path.resolve(strict=True)
-            if (path.is_symlink() or candidate_index(path) is None or
+            if (protected(path) or candidate_index(path) is None or
                 candidate_index(path)<2 or not path.is_file() or
                 not resolved.is_relative_to(folder) or
                 (not recursive and resolved.parent!=folder)):
-                status,message="SKIPPED","No longer a regular in-scope numbered candidate"
+                status,message="SKIPPED","Protected primary or no longer a regular in-scope numbered candidate"
             else:
                 recycler(str(path))
                 status,message="RECYCLED","Moved numbered candidate to system Recycle Bin / Trash"

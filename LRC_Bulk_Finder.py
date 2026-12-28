@@ -7,7 +7,8 @@ from __future__ import annotations
 import os
 import csv
 from lrclib_local import LocalLRCLIB, load_local_config
-from search_checkpoint import SearchCheckpoint, checkpoint_signature
+from sidecar_ownership import SidecarSpace, protected
+from search_checkpoint import SearchCheckpoint, checkpoint_signature, file_stamp
 from search_performance import MusicBrainzDiskCache, ProviderPerformance, choose_provider_order
 from progress_eta import RoundProgress
 from stop_control import check_stop, interruptible_sleep, stop_requested
@@ -25,6 +26,7 @@ from incremental_library import AUDIO_EXTENSIONS, safe_audio_files, IncrementalL
 import errno
 import hashlib
 import sqlite3
+import stat as file_stat
 import shutil
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -56,7 +58,7 @@ except ImportError as ex:
     print(f'Missing required Python package: {ex}. Run Start_LRC_Finder.bat.')
     raise SystemExit(2)
 
-VERSION = '2.9.9'
+VERSION = '3.0.0'
 HEADERS = {'User-Agent': 'LRCBulkFinder/2.5.0',
            'Accept': 'application/json, text/plain'}
 LRCLIB_IDENTIFIED = False
@@ -111,7 +113,11 @@ HISTORY_DAYS = 7
 # Request-level diagnostics; stored only in local reports. URL query strings
 # (which can contain song metadata or tokens) are deliberately not recorded.
 ACTIVE_HTTP_TRACE = None
-LIBRARY_MANAGED_SOURCES = {'NetEase','Musixmatch','Megalobiz','Tencent'}
+CHECKED_SOURCES = frozenset({'NetEase','Musixmatch','Megalobiz'})
+LIBRARY_MANAGED_SOURCES = CHECKED_SOURCES | {'Tencent'}
+# Test 2 could save a failed library lookup as NO_MATCH. Only those provider
+# histories and scans selecting them need a fresh response contract.
+PROVIDER_RESPONSE_REVISION = 'observed-library-response-1'
 
 
 def add_http_event(provider,url,status,started,detail=''):
@@ -159,11 +165,28 @@ def show_provider_availability():
     print('HTTP codes will be reported when exposed; READY is not proof the service is reachable.\n',flush=True)
 
 
+MATCH_REVISION = 'recording-name-2'
+LRCLIB_REVISION = 'validated-response-and-local-reviews-2'
+
+
+
 def search_history_key(provider,title,artist,album,duration):
     # Include the exact variants: changed AI/model/alias results get a new key.
     # Include code version: old matching criteria never poison a safer release.
     request=[VERSION,provider,str(title),str(artist),str(album),round(float(duration or 0),2),
              query_variants(title,artist)]
+    if provider in CHECKED_SOURCES:request.append(PROVIDER_RESPONSE_REVISION)
+    if VERSION_RE.search(str(title)):request.append(MATCH_REVISION)
+    if provider=='LRCLIB':
+        # Old online misses cannot suppress a new snapshot, changed search
+        # options, or the repaired response parser.
+        local=None
+        if LOCAL_LRCLIB is not None and not STAGED_ONLINE_MODE:
+            db=getattr(LOCAL_LRCLIB,'path',None)
+            if db is None:return None
+            try:local=(str(db),file_stamp(Path(db).stat()))
+            except OSError:return None
+        request.extend([LRCLIB_REVISION,LRCLIB_EXACT_FALLBACK,LRCLIB_ONLINE_FALLBACK,local])
     data=json.dumps(request,ensure_ascii=False,sort_keys=True)
     return hashlib.sha256(data.encode('utf-8')).hexdigest()
 
@@ -288,7 +311,7 @@ def transient_recovery_delay(source, streak, hint=None):
 
 
 def is_access_denied(ex):
-    return str(ex).startswith(('HTTP 401:', 'HTTP 403:'))
+    return str(ex).startswith(('HTTP 401:', 'HTTP 403:', 'Service code 401:', 'Service code 403:'))
 
 
 def legacy_lrclib_queue_paths(folder):
@@ -316,33 +339,67 @@ def merge_previous_lrclib_queue(folder, current):
     return list(unique.values())
 
 
-def load_provider_cooldowns(path):
-    global COOLDOWN_PATH,COOLDOWN_UNTIL
-    COOLDOWN_PATH=Path(path)
-    COOLDOWN_UNTIL={}
-    if not COOLDOWN_PATH.exists():return
+def _read_provider_cooldowns(path):
+    active={}
+    now=time.time()
+    if not path.is_file():return active
     try:
-        raw=json.loads(COOLDOWN_PATH.read_text(encoding='utf-8'))
+        raw=json.loads(path.read_text(encoding='utf-8'))
         for name,until in raw.items():
-            if name in tuple(dict.fromkeys(PROVIDERS+('BetterQQ',))) and time.time()<float(until)<time.time()+604801:
-                COOLDOWN_UNTIL[name]=float(until)
-                blocked[name]=f'429 cooldown active until {datetime.fromtimestamp(float(until)).isoformat(timespec="seconds")}'
-    except (OSError,ValueError,TypeError,AttributeError):
+            if name in PROVIDERS+('BetterQQ','SimpMusic') and now<float(until)<now+604801:
+                active[name]=float(until)
+    except (OSError,ValueError,TypeError,AttributeError,OverflowError):
         print('Warning: could not read provider cooldown file. Use provider rate limits responsibly.')
+    return active
+
+
+def load_library_cooldowns(folder):
+    """Keep the per-library 429 policy shared across searches and benchmarks.
+
+    RC2 wrote in the music folder. Respect unexpired entries there without
+    changing that file. Do not store the library's path in the new filename.
+    """
+    root=Path(folder).resolve()
+    key=hashlib.sha256(os.fsencode(os.path.normcase(str(root)))).hexdigest()
+    base=os.environ.get('APPDATA') or os.environ.get('LOCALAPPDATA')
+    local=Path(base) if base else Path.home()/'.config'
+    load_provider_cooldowns(local/'LRCBulkFinder'/'cooldowns'/(key+'.json'),
+                            legacy=root/'LRC_Provider_Cooldowns.json')
+
+
+def load_provider_cooldowns(path,*,legacy=None):
+    global COOLDOWN_PATH,COOLDOWN_UNTIL
+    for name in COOLDOWN_UNTIL:
+        if blocked.get(name,'').startswith(('429 cooldown active until ','429 for this run')):
+            blocked.pop(name,None)
+    COOLDOWN_PATH=Path(path)
+    COOLDOWN_UNTIL=_read_provider_cooldowns(COOLDOWN_PATH)
+    if legacy is not None:
+        for name,until in _read_provider_cooldowns(legacy).items():
+            COOLDOWN_UNTIL[name]=max(COOLDOWN_UNTIL.get(name,0),until)
+    for name,until in COOLDOWN_UNTIL.items():
+        blocked[name]=f'429 cooldown active until {datetime.fromtimestamp(until).isoformat(timespec="seconds")}'
 
 
 def record_rate_limit(provider,header):
     # Not a network retry. Records the required cooldown across restarts.
-    if provider not in tuple(dict.fromkeys(PROVIDERS+('BetterQQ',))):return
+    if provider not in PROVIDERS+('BetterQQ','SimpMusic'):return
     expiry=time.time()+retry_after_seconds(header)
     COOLDOWN_UNTIL[provider]=max(COOLDOWN_UNTIL.get(provider,0),expiry)
     if not COOLDOWN_PATH:return
+    temp=COOLDOWN_PATH.with_suffix('.'+uuid4().hex+'.tmp')
     try:
-        data={k:v for k,v in COOLDOWN_UNTIL.items() if v>time.time()}
-        temp=COOLDOWN_PATH.with_suffix('.tmp')
-        temp.write_text(json.dumps(data,indent=2),encoding='utf-8')
+        COOLDOWN_PATH.parent.mkdir(parents=True,exist_ok=True)
+        data=_read_provider_cooldowns(COOLDOWN_PATH)
+        for name,until in COOLDOWN_UNTIL.items():
+            if until>time.time():data[name]=max(data.get(name,0),until)
+        with temp.open('x',encoding='utf-8') as out:
+            json.dump(data,out,indent=2)
         temp.replace(COOLDOWN_PATH)
     except OSError as ex:print('    Warning: cannot persist provider cooldown:',ex)
+    finally:
+        try:temp.unlink(missing_ok=True)
+        except OSError:pass
 
 
 FAST_PROVIDERS = ('LRCLIB', 'SyncLRC', 'NetEase', 'Unison', 'LrcAPI')
@@ -598,6 +655,9 @@ MB_CACHE_DURATIONS={}
 MB_DISK_CACHE=None
 MB_CALLS=0
 MB_DISABLED_REASON=None
+MB_RETRY_AT=0.0
+MB_FAILURE_STREAK=0
+MB_DEFERRED=set()
 
 def musicbrainz_variant(title,artist,duration):
     """Optional one-query metadata lookup for Greek and international tracks.
@@ -606,7 +666,7 @@ def musicbrainz_variant(title,artist,duration):
     version. Greek-script variants retain the older Greeklish search thresholds.
     No result is accepted as proof that lyrics match a recording.
     """
-    global MB_CALLS,MB_DISABLED_REASON
+    global MB_CALLS,MB_DISABLED_REASON,MB_RETRY_AT,MB_FAILURE_STREAK
     key=(normalize(title),normalize(artist))
     duration_key=round(float(duration or 0),1)
     if key in MB_CACHE and (key not in MB_CACHE_DURATIONS or
@@ -614,26 +674,40 @@ def musicbrainz_variant(title,artist,duration):
         return MB_CACHE[key]
     MB_CACHE[key]=None
     MB_CACHE_DURATIONS[key]=duration_key
-    if not MB_ENABLED or MB_DISABLED_REASON or not title or not artist:return None
+    if not MB_ENABLED or not title or not artist:return None
+    MB_DEFERRED.discard(key)
     if GREEK_MODE and any('\u0370'<=c<='\u03ff' for c in title):return None
     if MB_DISK_CACHE is not None:
         found,cached=MB_DISK_CACHE.lookup(title,artist,duration,GREEK_MODE)
         if found:
             MB_CACHE[key]=cached
             return cached
+    # A local disk hit is safe even if online lookups are paused. Never
+    # wait for the optional service or block the primary lyrics providers.
+    if MB_DISABLED_REASON or time.monotonic()<MB_RETRY_AT:
+        MB_DEFERRED.add(key)
+        return None
     try:
         print('    MusicBrainz metadata: optional lookup starting (bounded request)...',flush=True)
         query='"'+title.replace('"','')+'" '+artist.replace('"','')
         data=direct_json('MusicBrainz','https://musicbrainz.org/ws/2/recording',
             {'query':query,'fmt':'json','limit':10})
         MB_CALLS+=1
-        rows=data.get('recordings',[]) if isinstance(data,dict) else []
+        if not isinstance(data,dict) or not isinstance(data.get('recordings'),list):
+            raise ProviderFailure('Invalid MusicBrainz response')
+        rows=data['recordings']
+        MB_FAILURE_STREAK=0
+        MB_RETRY_AT=0.0
         for r in rows:
-            rt=r.get('title','')
-            credits=r.get('artist-credit',[])
-            ra=''.join(c.get('name','') for c in credits if isinstance(c,dict)) or artist
+            if not isinstance(r,dict):continue
+            rt=r.get('title')
+            credits=r.get('artist-credit') or []
+            if not isinstance(rt,str) or not rt or not isinstance(credits,list):continue
+            ra=''.join(c['name'] for c in credits if isinstance(c,dict)
+                       and isinstance(c.get('name'),str)) or artist
             length=r.get('length')
-            if not rt or not ra:continue
+            if length is not None and (type(length) not in (int,float) or
+                                       not math.isfinite(length) or length<0):continue
             if GREEK_MODE:
                 # Only seek a Greek-script alternative for likely Greeklish input.
                 if not any('\u0370'<=ch<='\u03ff' for ch in rt):continue
@@ -655,11 +729,18 @@ def musicbrainz_variant(title,artist,duration):
             MB_DISK_CACHE.save(title,artist,duration,GREEK_MODE,MB_CACHE[key])
     except ProviderFailure as ex:
         # Optional metadata lookup never stops a lyrics search.
-        if ex.stall or ex.timeout or is_access_denied(ex) or any(code in str(ex) for code in ('HTTP 503','HTTP 429','HTTP 502','HTTP 500')):
+        MB_DEFERRED.add(key)
+        MB_FAILURE_STREAK+=1
+        if (ex.stall or ex.budget or ex.rate_limit or is_access_denied(ex)
+                or str(ex).startswith('HTTP 429') or MB_FAILURE_STREAK>=3):
             MB_DISABLED_REASON=str(ex)
-            print(f'    MusicBrainz unavailable ({ex}); disabling optional lookups for this run.')
+            print(f'    MusicBrainz unavailable ({ex}); disabling online metadata for this run.')
         else:
-            print(f'    MusicBrainz metadata unavailable ({ex}); use existing spellings.')
+            delay=max(60*MB_FAILURE_STREAK,
+                      retry_after_seconds(ex.retry_after) if ex.retry_after else 0)
+            MB_RETRY_AT=time.monotonic()+delay
+            print(f'    MusicBrainz unavailable ({ex}); continuing without waiting. '
+                  f'Next optional lookup on a later song after {delay:.0f}s.')
     return MB_CACHE[key]
 
 
@@ -750,7 +831,7 @@ def query_variants(title,artist):
         plan=list(G2G_SONG_PLANS[key])
         # MusicBrainz remains an optional source of verified Greek metadata;
         # preserve title/artist aliases as highest priority over its guesses.
-        mb=MB_CACHE.get(key)
+        mb=MB_CACHE.get(key) if MB_ENABLED else None
         if mb and not GREEK_TITLE_ALIASES.get(normalize(clean_title_for_greek(title))):
             mbtitle,mbartist=mb
             if mbtitle and (normalize(mbtitle),normalize(mbartist)) != (normalize(title),normalize(artist)):
@@ -887,7 +968,10 @@ def _read_audio_info(path):
 
 def song_info(path):
     if LIBRARY_INDEX is not None:
-        return LIBRARY_INDEX.metadata(path,_read_audio_info)
+        try:
+            return LIBRARY_INDEX.metadata(path,_read_audio_info)
+        except sqlite3.Error as ex:
+            _disable_incremental_index(ex)
     return _read_audio_info(path)
 
 
@@ -895,7 +979,7 @@ def _audio_stamp(path):
     """Fingerprint the file whose metadata is used for this search."""
     try:
         info=path.stat()
-        return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns)
+        return file_stamp(info)
     except OSError:
         return None
 
@@ -933,21 +1017,32 @@ def bounded_preflight_metadata(candidates,limit,read_info,live_check,check_cance
     return selected,cache,live
 
 
-def start_incremental_index(folder,paths):
+def _disable_incremental_index(error=None):
     global LIBRARY_INDEX
     if LIBRARY_INDEX is not None:
         try:LIBRARY_INDEX.close()
-        except Exception:pass
+        except sqlite3.Error:pass
     LIBRARY_INDEX=None
+    if error is not None:
+        print('Incremental index unavailable; falling back to ordinary safe scan:',error)
+
+
+def start_incremental_index(folder,paths=None):
+    global LIBRARY_INDEX
+    _disable_incremental_index()
     if __import__('os').environ.get('LRC_INCREMENTAL','0')!='1':return
     try:
         LIBRARY_INDEX=IncrementalLibrary(folder)
+        if paths is None:
+            # Online preflight populates the index lazily, up to the requested
+            # number of eligible tracks (plus any skipped LIVE tags).
+            LIBRARY_INDEX.begin_preflight()
+            return
         summary=LIBRARY_INDEX.inventory(paths)
         print('INCREMENTAL LIBRARY:',', '.join(f'{k}={summary[k]}' for k in ('new','changed','unchanged')),
               'cached metadata:',LIBRARY_INDEX.database,flush=True)
     except (OSError,ValueError,sqlite3.Error) as ex:
-        LIBRARY_INDEX=None
-        print('Incremental index unavailable; falling back to ordinary safe scan:',ex)
+        _disable_incremental_index(ex)
 
 
 class ProviderFailure(Exception):
@@ -1093,8 +1188,11 @@ def direct_get(provider,url,params):
 def direct_json(provider,url,params):
     raw=direct_get(provider,url,params)
     if raw is None:return None
-    try:return json.loads(raw)
+    try:value=json.loads(raw)
     except (ValueError,TypeError) as ex:raise ProviderFailure('Invalid JSON returned') from ex
+    if provider=='LRCLIB' and value is None:
+        raise ProviderFailure('Invalid LRCLIB response: JSON null')
+    return value
 
 
 def lrc_lines(text):
@@ -1154,11 +1252,13 @@ def version_signature(title):
     if re.search(r'\b(edit)\b',norm) and 'radio' not in markers:markers.add('edit')
     for token in ('instrumental','acoustic','karaoke','live','demo','remaster','sped up','slowed'):
         if re.search(r'\b'+re.escape(token)+r'(?:ed)?\b',norm):markers.add(token)
-    # Capture descriptive version names in parentheses or after a dash.
+    # Keep the name as well as the kind of mix. Normalization makes equivalent
+    # "(Alpha Remix)", "[Alpha Remix]" and " - Alpha Remix" comparable.
     descriptors=[]
-    for value in re.findall(r'\(([^)]{2,100})\)',title):
+    for paren,bracket in re.findall(r'\(([^()]*)\)|\[([^\[\]]*)\]',title):
+        value=paren or bracket
         if VERSION_RE.search(value):descriptors.append(normalize(value))
-    dash=re.search(r'\s[-–]\s(.{2,100})$',title)
+    dash=re.search(r'\s[-–—]\s(.+)$',title)
     if dash and VERSION_RE.search(dash.group(1)):descriptors.append(normalize(dash.group(1)))
     return frozenset(markers),frozenset(descriptors)
 
@@ -1167,6 +1267,10 @@ def same_recording_version(title,candidate):
     tags_a,descriptions_a=version_signature(title)
     tags_b,descriptions_b=version_signature(candidate)
     if tags_a!=tags_b:return False
+    # Do not let a fuzzy title match hide a different mix name. When the
+    # boundary is ambiguous keep all words, ignoring case and punctuation.
+    if 'mix' in tags_a:
+        return normalize(title)==normalize(candidate)
     # Named remixes must refer to the same named mix, not a different remix.
     if descriptions_a or descriptions_b:
         return bool(descriptions_a and descriptions_b and descriptions_a==descriptions_b)
@@ -1224,6 +1328,14 @@ class CandidateReview:
             self.items.append((provider,title,artist,note,body))
 
 
+def _source_reviews(review, source):
+    """Preserve distinct display labels but count all routes for negative caching."""
+    count=review.count.get(source,0)
+    if source=='LRCLIB':count+=review.count.get('LRCLIB local',0)
+    return count
+
+
+
 def candidate_path(track,position=1):
     """Keep candidate(s) beside the MP3 without masquerading as approved LRC.
 
@@ -1249,9 +1361,14 @@ def export_review_candidates(track,rnd,review,review_folder=None):
     wanted={row[-1] for row in review.items if row[-1]}
     body_to_path={}
     if wanted:
+        try:
+            space=SidecarSpace(track.parent)
+        except OSError as ex:
+            print('      Cannot establish safe candidate names:',ex,flush=True)
+            return [[str(track),rnd,p,t,a,n,''] for p,t,a,n,_ in review.items]
         for index in range(1,101):
             target=candidate_path(track,index)
-            if not target.is_file():continue
+            if space.reserved(target) or target.is_symlink() or not target.is_file():continue
             try:
                 old=read_lyric_text(target)
             except (OSError,ValueError):
@@ -1271,7 +1388,7 @@ def export_review_candidates(track,rnd,review,review_folder=None):
                 continue
             while position<=100:
                 target=candidate_path(track,position)
-                if target.exists():
+                if space.occupied(target) or target.exists():
                     position+=1
                     continue
                 try:
@@ -1289,7 +1406,7 @@ def export_review_candidates(track,rnd,review,review_folder=None):
                     print(f'      Warning: candidate not saved ({target.name}): {ex}',flush=True)
                     break
             else:
-                print('      Warning: 100 candidate sidecars already exist; no additional candidate saved.',flush=True)
+                print('      Warning: no free candidate slot among 100 names; existing files and reserved primaries preserved.',flush=True)
         output.append([str(track),rnd,provider,title,artist,note,saved_path])
     return output
 
@@ -1351,16 +1468,24 @@ def _shift_promotion_alternatives(candidate, stem, alternatives):
     for number, source in alternatives:
         destination=candidate if number==2 else candidate.with_name(
             stem+f'.candidate.{number-1}.lrc')
-        if destination.exists():
-            return shifted, f'{destination.name} already exists; remaining alternatives unchanged'
         try:
+            space=SidecarSpace(candidate.parent)
+            if space.reserved(source) or source.is_symlink() or space.occupied(destination):
+                return shifted, 'reserved or occupied sidecar name; remaining alternatives unchanged'
+            original=_audio_stamp(source)
+            if original is None:
+                return shifted, 'unavailable alternative retained'
             raw=source.read_bytes()
             _write_exclusive_lrc(destination,raw)
+            if protected(source) or original!=_audio_stamp(source):
+                return shifted, 'alternative changed or reserved during shift; both copies retained'
             try:
                 source.unlink()
             except OSError:
-                # Source still exists: attempt to undo our copy, not overwrite.
-                try:destination.unlink()
+                # Only roll back a still-identical, unclaimed copy.
+                try:
+                    if not protected(destination) and destination.read_bytes()==raw:
+                        destination.unlink()
                 except OSError:pass
                 raise
         except OSError as ex:
@@ -1380,14 +1505,22 @@ def promote_candidate_file(candidate):
     if not candidate.name.lower().endswith(suffix):
         return 'SKIPPED','not a primary .candidate.lrc file'
     original_stem=candidate.name[:-len(suffix)]
-    matches=[candidate.with_name(original_stem+ext) for ext in AUDIO_EXTENSIONS
-             if candidate.with_name(original_stem+ext).is_file()]
+    try:
+        space=SidecarSpace(candidate.parent)
+        if candidate.is_symlink() or space.reserved(candidate):
+            return 'SKIPPED','Protected primary LRC or symbolic link'
+        matches=space.audio_for(original_stem)
+    except OSError as ex:
+        return 'ERROR',f'cannot establish sidecar ownership: {ex}'
     if len(matches)!=1:
         return 'SKIPPED','Expected exactly one matching audio track for sidecar'
     mp3=matches[0]
     target=candidate.with_name(original_stem+'.lrc')
     if not mp3.is_file():return 'SKIPPED','matching MP3 not found'
-    if target.exists():return 'SKIPPED','existing .lrc preserved (never overwrite)'
+    if target.name.casefold() in space.lyrics:
+        return 'SKIPPED','existing .lrc preserved (never overwrite)'
+    original=_audio_stamp(candidate)
+    if original is None:return 'SKIPPED','candidate unavailable'
     try:
         raw=candidate.read_bytes()
         lyrics=decode_lyric_bytes(raw)
@@ -1406,12 +1539,16 @@ def promote_candidate_file(candidate):
                              lyrics) is not None
     ending=b'\r\n' if b'\r\n' in body else b'\n'
     marked=raw if already_marked else bom+b'[00:00.00] candidate'+ending+body
+    if protected(candidate) or original!=_audio_stamp(candidate):
+        return 'SKIPPED','Candidate changed or became a protected primary'
     try:
         _write_exclusive_lrc(target,marked)
     except FileExistsError:
         return 'SKIPPED','an .lrc appeared during promotion (never overwrite)'
     except OSError as ex:
         return 'ERROR',f'could not write .lrc; primary candidate retained: {ex}'
+    if protected(candidate) or original!=_audio_stamp(candidate):
+        return 'PARTIAL','Created marked LRC. Protected or changed source retained.'
     try:
         candidate.unlink()
     except OSError as ex:
@@ -1676,15 +1813,27 @@ def provider_lrclib(title,artist,album,duration,review):
         LRCLIB_ACTIVE_DEADLINE=previous_deadline
 
 
+def _valid_lrclib_row(row):
+    if not isinstance(row,dict) or 'error' in row:return False
+    if not all(isinstance(row.get(k),str) and row[k].strip() for k in ('trackName','artistName')):
+        return False
+    return ('syncedLyrics' in row and
+            (row['syncedLyrics'] is None or isinstance(row['syncedLyrics'],str)))
+
+
 def _provider_lrclib_online(title,artist,album,duration,review):
-    candidates=[]
+    invalid_row=False
     seen=set()
     for qt,qa in query_variants(title,artist)[:2]:
         res=direct_json('LRCLIB','https://lrclib.net/api/search',
             {'q':(qa+' '+qt).strip()})
         ranked=[]
-        for row in (res if isinstance(res,list) else []):
-            if not isinstance(row,dict):continue
+        if not isinstance(res,list):
+            raise ProviderFailure('Invalid LRCLIB search response: expected an array')
+        for row in res:
+            if not _valid_lrclib_row(row):
+                invalid_row=True
+                continue
             rid=row.get('id') or (row.get('trackName'),row.get('artistName'))
             if str(rid) in seen:continue
             seen.add(str(rid))
@@ -1705,13 +1854,17 @@ def _provider_lrclib_online(title,artist,album,duration,review):
         args={'track_name':title,'artist_name':artist,'duration':round(duration,2)}
         if album:args['album_name']=album
         row=direct_json('LRCLIB','https://lrclib.net/api/get',args)
-        if isinstance(row,dict):
+        # HTTP 404 on an exact lookup has no entity. JSON null was rejected upstream.
+        if row is not None:
+            if not _valid_lrclib_row(row):
+                raise ProviderFailure('Invalid LRCLIB exact result')
             lyr=row.get('syncedLyrics')
             if lyr:
                 ot=row.get('trackName','');oa=row.get('artistName','')
                 ok,note=acceptable(title,artist,duration,ot,oa,row.get('duration'),lyr)
                 if ok:return Hit(lyr,'LRCLIB',note,'LRCLIB_EXACT_SIGNATURE',True)
                 review.add('LRCLIB',ot,oa,note,lyrics=lyr)
+    if invalid_row:raise ProviderFailure('Incomplete LRCLIB search: invalid result row')
     return None
 
 
@@ -1792,22 +1945,144 @@ def provider_liriqo(title,artist,album,duration,review):
     return None
 
 
+def _transport_timeout(error):
+    """Match typed socket timeouts, including requests-wrapped urllib3 reads."""
+    from requests.exceptions import Timeout
+    from urllib3.exceptions import ReadTimeoutError, ConnectTimeoutError
+    todo=[error]
+    seen=set()
+    while todo:
+        exc=todo.pop()
+        if not isinstance(exc,BaseException) or id(exc) in seen:continue
+        seen.add(id(exc))
+        if isinstance(exc,(TimeoutError,Timeout,ReadTimeoutError,ConnectTimeoutError)):
+            return True
+        todo.extend([exc.__cause__,*exc.args])
+    return False
+
+
+def _provider_response_error(code,header=None,*,api=False):
+    # Keep server-side status codes separate from transport timeouts. Avoid
+    # logging URLs, cookies, user queries, or untrusted response bodies.
+    prefix='Service code' if api else 'HTTP'
+    retry=str(math.ceil(retry_after_seconds(header))) if header and code in (429,503) else None
+    return ProviderFailure(f'{prefix} {code}: request refused or unavailable',
+                           rate_limit=code==429,retry_after=retry)
+
+
+def _check_library_response(source,url,response):
+    code=response.status_code
+    if not 200<=code<300:
+        raise _provider_response_error(code,response.headers.get('Retry-After'))
+    if source=='Megalobiz':
+        if not response.content.strip():
+            raise ProviderFailure('Empty provider response')
+        return
+    try:
+        data=response.json()
+    except (ValueError,TypeError):
+        raise ProviderFailure('Invalid provider JSON') from None
+    if not isinstance(data,dict):
+        raise ProviderFailure('Invalid provider payload')
+    if source=='NetEase':
+        code=data.get('code')
+        if type(code) is not int:
+            raise ProviderFailure('Missing NetEase response code')
+        if code!=200:
+            raise _provider_response_error(code,response.headers.get('Retry-After'),api=True)
+        if urllib.parse.urlsplit(url).path.endswith('/search/pc'):
+            result=data.get('result')
+            if isinstance(result,dict):
+                songs=result.get('songs')
+                if isinstance(songs,list) and (songs or not result.get('songCount')):return
+                if songs is None and result.get('songCount')==0:return
+            raise ProviderFailure('Incomplete NetEase search response')
+        if data.get('nolyric') is True or data.get('uncollected') is True:return
+        if not isinstance(data.get('lrc'),dict) or not isinstance(data['lrc'].get('lyric'),str):
+            raise ProviderFailure('Incomplete NetEase lyrics response')
+    elif source=='Musixmatch':
+        message=data.get('message')
+        header=message.get('header') if isinstance(message,dict) else None
+        if not isinstance(header,dict) or type(header.get('status_code')) is not int:
+            raise ProviderFailure('Missing Musixmatch response code')
+        if header['status_code']!=200:
+            raise _provider_response_error(header['status_code'],response.headers.get('Retry-After'),api=True)
+
+
+class _CheckedSession:
+    """Instance-local adapter for the three syncedlyrics providers used here.
+
+    Their common search() catches transport errors and returns None. Use each
+    provider directly, observing only its own session. The caller collects
+    this worker's events even on failure. Never write into a later song's trace.
+    """
+    def __init__(self,source,session,events):
+        self.source=source
+        self.session=session
+        self.events=events
+
+    def __getattr__(self,name):
+        return getattr(self.session,name)
+
+    def get(self,url,*args,**kwargs):
+        started=time.monotonic()
+        event={'provider':self.source,'endpoint':urllib.parse.urlsplit(url).hostname or self.source,
+               'status':'NETWORK_ERROR','detail':''}
+        response=None
+        try:
+            response=self.session.get(url,*args,**kwargs)
+            event['status']=str(response.status_code)
+            _check_library_response(self.source,url,response)
+            return response
+        except ProviderFailure as error:
+            event['detail']=str(error)
+            if response is not None:response.close()
+            raise
+        except Exception as error:
+            if response is not None:response.close()
+            timeout=_transport_timeout(error)
+            event['status']='NETWORK_TIMEOUT' if timeout else 'NETWORK_ERROR'
+            event['detail']=type(error).__name__
+            reason='network timeout' if timeout else 'request failed'
+            raise ProviderFailure(f'{reason} ({type(error).__name__})',timeout=timeout) from error
+        finally:
+            event['elapsed_seconds']=round(max(0.0,time.monotonic()-started),3)
+            self.events.append(event)
+
+
+def _library_lookup(provider,query,events):
+    if provider not in CHECKED_SOURCES:
+        raise ProviderFailure('Unknown provider')
+    provider_class=getattr(syncedlyrics,provider,None)
+    if provider_class is None:
+        raise ProviderFailure('Provider unavailable in installed syncedlyrics')
+    client=provider_class()
+    with client.session as session:
+        client.session=_CheckedSession(provider,session,events)
+        result=client.get_lrc(query)
+        if not events:
+            raise ProviderFailure('Provider returned without an observable request')
+        return (result.synced or result.unsynced) if result is not None else None
+
+
 def provider_syncedlyrics(provider,title,artist,album,duration,review):
     for t,a in query_variants(title,artist):
         wait_for(provider)
-        # This third-party library may swallow HTTP errors internally, so a None
-        # result is a completed search from our viewpoint, not a proven database miss.
-        query=f'{t} {a}'
+        events=[]
         try:
-            lyr=bounded_blocking_search(provider,lambda: syncedlyrics.search(query,providers=[provider],plain_only=False),13)
+            lyr=bounded_blocking_search(provider,
+                lambda: _library_lookup(provider,f'{t} {a}',events),13)
         except ProviderFailure:
             raise
-        except Exception as ex:
-            raise ProviderFailure(f'{type(ex).__name__}: {str(ex)[:120]}',timeout=('timed out' in str(ex).lower() or 'timeout' in type(ex).__name__.lower())) from ex
+        except Exception as error:
+            timeout=_transport_timeout(error)
+            reason='network timeout' if timeout else 'provider lookup failed'
+            raise ProviderFailure(f'{reason} ({type(error).__name__})',timeout=timeout) from error
+        finally:
+            if ACTIVE_HTTP_TRACE is not None:ACTIVE_HTTP_TRACE.extend(tuple(events))
         if isinstance(lyr,str) and plausible_lrc(lyr,duration):
-            # Provider does not return resolved recording ID or duration; weaker check.
+            # Search-only results still have no verified recording identity.
             review.add(provider,t,a,'Unverified search-only response; candidate only',lyrics=lyr)
-            continue
     return None
 
 
@@ -1868,7 +2143,7 @@ def search_song(title,artist,album,duration,review,*,only_providers=None,retry_t
     invalid responses and other errors NEVER trigger another round.
     """
     global ACTIVE_HTTP_TRACE, LRCLIB_ACTIVE_DEADLINE
-    calls=[];completed=0;failures=0;real_timeouts=0
+    calls=[];completed=0;failures=0;real_timeouts=0;rate_limited=False
     if timings is None:timings=[]
     if request_traces is None:request_traces=[]
     if retry_targets is None:retry_targets=set()
@@ -1890,6 +2165,13 @@ def search_song(title,artist,album,duration,review,*,only_providers=None,retry_t
     sources=tuple(only_providers) if only_providers is not None else (ACTIVE_PROVIDERS if ACTIVE_PROVIDERS is not None else PROVIDERS)
     global LRCLIB_503_STREAK, LRCLIB_503_RETRY_AT
     for source in sources:
+        if source=='Tencent' and not OPTIONAL_TENCENT_AVAILABLE:
+            failures+=1
+            calls.append('Tencent=UNAVAILABLE (optional dependency not installed)')
+            timings.append((source,0.0))
+            request_traces.append([])
+            print_provider_state(source,'UNAVAILABLE',reason='optional dependency not installed; request not sent')
+            continue
         history_key=search_history_key(source,title,artist,album,duration) if HISTORY_ENABLED else None
         if history_key and history_key in HISTORY_CACHE:
             completed+=1
@@ -1898,23 +2180,16 @@ def search_song(title,artist,album,duration,review,*,only_providers=None,retry_t
             request_traces.append([])
             print_provider_state(source,'CACHED_NO_MATCH',reason='7-day history; request not sent')
             continue
-        if source=='Tencent' and not OPTIONAL_TENCENT_AVAILABLE:
-            calls.append('Tencent=UNAVAILABLE (optional dependency not installed)')
-            timings.append((source,0.0))
-            request_traces.append([])
-            print_provider_state(source,'UNAVAILABLE',reason='optional dependency not installed; request not sent')
-            continue
         if source=='LRCLIB' and source in blocked and LOCAL_LRCLIB is not None and not STAGED_ONLINE_MODE:
             # A remote 503/429/access restriction does not prevent genuine
             # read-only offline lookups. Never make a network request here.
             started=time.monotonic();trace=[];request_traces.append(trace)
             ACTIVE_HTTP_TRACE=trace
-            before=review.count.get('LRCLIB local',0)
             hit=local_lrclib_search(title,artist,duration,review)
             ACTIVE_HTTP_TRACE=None
             elapsed=time.monotonic()-started;timings.append((source,elapsed))
             if hit:
-                calls.append('LRCLIB=SAVED')
+                calls.append('LRCLIB=VERIFIED_MATCH')
                 print_provider_state(source,'LRC_FOUND_OFFLINE',elapsed,trace,'online blocked; local SQLite verified')
                 return hit,'SAVED','LRCLIB local SQLite verified match',calls
             calls.append(f'LRCLIB=SKIPPED (online blocked: {blocked[source]}; offline checked)')
@@ -1960,15 +2235,17 @@ def search_song(title,artist,album,duration,review,*,only_providers=None,retry_t
         trace=[]
         request_traces.append(trace)
         ACTIVE_HTTP_TRACE=trace
-        review_before=review.count.get(source,0)
+        review_before=_source_reviews(review,source)
         try:
             if source in functions:
                 hit=functions[source](title,artist,album,duration,review)
             else:
                 hit=provider_syncedlyrics(source,title,artist,album,duration,review)
+            if source=='LRCLIB' and not hit and any(event.get('status')=='LOCAL_DB_ERROR' for event in trace):
+                raise ProviderFailure('Local LRCLIB lookup incomplete')
             completed+=1
-            had_review=review.count.get(source,0)>review_before
-            calls.append(f'{source}='+('SAVED' if hit else 'REVIEW_AVAILABLE' if had_review else 'NO_MATCH'))
+            had_review=_source_reviews(review,source)>review_before
+            calls.append(f'{source}='+('VERIFIED_MATCH' if hit else 'REVIEW_AVAILABLE' if had_review else 'NO_MATCH'))
             print_provider_state(source,('LRC_FOUND' if hit and hit.verified else 'REVIEW_AVAILABLE' if (had_review or hit) else 'NO_MATCH'),time.monotonic()-started,trace)
             errors[source]=0
             PROVIDER_ERROR_STREAK[source]=0
@@ -2003,6 +2280,7 @@ def search_song(title,artist,album,duration,review,*,only_providers=None,retry_t
             calls.append(f'{source}=ERROR ({ex})')
             if ex.timeout and not ex.rate_limit:real_timeouts+=1
             if ex.rate_limit:
+                rate_limited=True
                 record_rate_limit(source,ex.retry_after)
                 blocked[source]='429 for this run; cooldown recorded'+(f' (Retry-After {ex.retry_after})' if ex.retry_after else '')
                 print_provider_state(source,'HTTP_429_DISABLED',time.monotonic()-started,trace,str(ex)+'; cooldown persisted')
@@ -2085,8 +2363,8 @@ def search_song(title,artist,album,duration,review,*,only_providers=None,retry_t
         # A disabled provider is not a fresh timeout on every later song.
         suffix=f'{completed} provider(s) finished NO_MATCH; {failures} unavailable/skipped'
         return None,'NOT_FOUND_PARTIAL' if failures else 'NOT_FOUND',suffix,calls
-    if real_timeouts or any(c.startswith(x+'=ERROR (429') for x in (ACTIVE_PROVIDERS if ACTIVE_PROVIDERS is not None else PROVIDERS) for c in calls):
-        return None,'DEFERRED_RATE_LIMIT','All checked providers were rate-limited or timed out; no automatic retry without an actual pending timeout',calls
+    if real_timeouts or rate_limited:
+        return None,'DEFERRED_RATE_LIMIT','No provider completed. A rate limit or timeout prevents completion. No automatic retry is pending.',calls
     return None,'SERVER_ERROR',f'No provider completed; {failures} non-timeout failures/skips; no automatic retry',calls
 
 
@@ -2113,24 +2391,55 @@ def save_hit(track,hit):
     except (OSError,ValueError) as ex:print('      WARNING: LRC not added to undo journal:',ex,flush=True)
 
 
+def _primary_lrc_state(track):
+    """True for an existing file, None for missing, False for a blocked path."""
+    try:
+        mode=track.with_suffix('.lrc').stat().st_mode
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return False
+    return file_stat.S_ISREG(mode)
+
+
+def report_lrc_coverage(total,existing,saved,ambiguous=0,unusable=0):
+    """Inventory at discovery plus our successful writes, without another tree walk."""
+    covered=existing+saved
+    pct=f'{100*covered/total:.1f}%' if total else 'N/A'
+    print('Existing LRC at start:',existing)
+    print('New LRC saved:',saved)
+    print('Coverage counts primary files, including LIVE, across the scanned scope. '
+          'Candidates excluded. No content or sync check.')
+    if ambiguous:print('Ambiguous audio paths excluded from coverage:',ambiguous)
+    if unusable:print('Blocked or unreadable LRC paths skipped, not counted as covered:',unusable)
+    print(f'Folder LRC coverage: {covered}/{total} ({pct}) | Existing: {existing} | New: {saved}',flush=True)
+
+
+def _empty_summary(tracks,existing,live,ambiguous,unusable):
+    print('\n=============== FINAL SUMMARY ===============')
+    print('No eligible missing tracks in this selection. No provider searches.')
+    print('LIVE tracks skipped (not searched):',live)
+    report_lrc_coverage(len(tracks),existing,0,ambiguous,unusable)
+
+
 def write_summary(folder,selected,states):
     lists=[('LRC_Skipped.txt',{'NO_METADATA'},'NO USABLE ARTIST/TITLE METADATA; NO ONLINE LYRICS SEARCH'),
-           ('LRC_Not_Found.txt',{'NOT_FOUND','NOT_FOUND_PARTIAL'},
-            'NO SYNCED LYRICS OR CANDIDATES FROM COMPLETED SEARCHES (some providers may be unavailable)'),
+           ('LRC_Not_Found.txt',{'NOT_FOUND'},
+            'NO SYNCED LYRICS OR CANDIDATES FROM COMPLETED SEARCHES'),
            ('LRC_Review_Needed.txt',{'REVIEW_AVAILABLE','REVIEW_PARTIAL'},
             'TIMED LYRICS CANDIDATES FOUND - REVIEW REQUIRED, NOTHING AUTO-INSTALLED'),
-           ('LRC_Timeouts.txt',{'TIMEOUT','DEFERRED_RATE_LIMIT','SERVER_ERROR','INTERRUPTED'},
-            'UNFINISHED SEARCHES / REAL TIMEOUTS / 429 / SERVER ERRORS (only actual TIMEOUT is auto-retried)')]
+           ('LRC_Timeouts.txt',{'TIMEOUT','DEFERRED_RATE_LIMIT','SERVER_ERROR','INTERRUPTED','NOT_FOUND_PARTIAL'},
+            'UNFINISHED OR PARTIAL SEARCHES / REAL TIMEOUTS / 429 / SERVER ERRORS (only actual TIMEOUT is auto-retried)')]
+    counts={}
     for filename,statuses,head in lists:
         f=folder/filename
         rows=[(p,states[p][1]) for p in selected if states[p][0] in statuses and not p.with_suffix('.lrc').exists()]
+        counts[filename]=len(rows)
         with f.open('w',encoding='utf-8-sig') as out:
             out.write(head+'\n')
             out.write('Selected folder: '+str(folder)+'\nCount: '+str(len(rows))+'\n\n')
             for p,msg in rows:out.write(f'{p} | {msg}\n')
-    return (sum(states[p][0] in {'NOT_FOUND','NOT_FOUND_PARTIAL'} and not p.with_suffix('.lrc').exists() for p in selected),
-            sum(states[p][0] in {'TIMEOUT','DEFERRED_RATE_LIMIT','SERVER_ERROR','INTERRUPTED'} and not p.with_suffix('.lrc').exists() for p in selected))
-
+    return counts['LRC_Not_Found.txt'],counts['LRC_Timeouts.txt']
 
 
 def lrclib_catchup_queue_path(folder):
@@ -2199,7 +2508,7 @@ def run_lrclib_catchup(folder):
         LRCLIB_ONLINE_FALLBACK=True
     if LRCLIB_ONLINE_FALLBACK and not configure_lrclib_contact(program_folder()):return
     if LRCLIB_ONLINE_FALLBACK:
-        load_provider_cooldowns(folder/'LRC_Provider_Cooldowns.json')
+        load_library_cooldowns(folder)
     if LRCLIB_ONLINE_FALLBACK and 'LRCLIB' in blocked:
         print('LRCLIB is currently unavailable:',blocked['LRCLIB'])
         print('The queue is unchanged. Try again after the official cooldown.')
@@ -2351,13 +2660,19 @@ def run_offline_lrclib_folder(folder):
     mp3s,collisions=safe_audio_files(folder,recursive)
     if collisions:print('Skipping ambiguous sidecar stems (multiple formats):',len(collisions))
     start_incremental_index(folder,mp3s)
-    eligible=[];existing=0;live=0
+    eligible=[];existing=0;live=0;unusable=0
     for track in mp3s:
+        check_stop()
+        sidecar=_primary_lrc_state(track)
+        if sidecar is True:existing+=1
+        if sidecar is False:unusable+=1
         if is_live_track(track.stem):live+=1;continue
-        if track.with_suffix('.lrc').exists():existing+=1;continue
+        if sidecar is not None:continue
         eligible.append(track)
     print(f'Found {len(mp3s)} supported audio tracks; {existing} already had .lrc; {live} filename-LIVE skipped; {len(eligible)} potentially eligible.',flush=True)
-    if not eligible:return
+    if not eligible:
+        _empty_summary(mp3s,existing,live,len(collisions),unusable)
+        return
     howmany=input('How many eligible songs? [20 for test, A for all]: ').strip().lower()
     if howmany!='a':
         try:n=int(howmany) if howmany else 20
@@ -2452,6 +2767,7 @@ def run_offline_lrclib_folder(folder):
         print('OFFLINE SCAN SUMMARY (no internet access):',flush=True)
         print('STAGE FINAL:',stage_counts.line(),flush=True)
         print(stage_counts.start('OFFLINE'),flush=True)  # zero stage, keep run totals
+        report_lrc_coverage(len(mp3s),existing,counts['SAVED'],len(collisions),unusable)
         print('  Processed:',processed,'of',len(eligible),flush=True)
         for key in ('SAVED','REVIEW','NO_MATCH','NO_METADATA','LIVE_SKIPPED','EXISTS','ERROR'):
             if counts[key]:print(' ',key,':',counts[key],flush=True)
@@ -2534,13 +2850,20 @@ def main(*, profile_database=None):
         print('STAGED SEARCH: 1/3 offline for all; 2/3 online for misses; 3/3 timeouts only.')
     elif not profile_database:
         configure_local_lrclib(program_folder())
-    load_provider_cooldowns(folder/'LRC_Provider_Cooldowns.json')
+    load_library_cooldowns(folder)
     configure_lrclib_contact(program_folder())
     global MB_ENABLED,GREEK_MODE,ACTIVE_PROVIDERS,G2G_ENABLED,G2G_TOOL,HISTORY_ENABLED,COMPLETE_FIRST_PASS,MB_DISK_CACHE
     GREEK_MODE=input('Greeklish / Greek folder? [y/N]: ').strip().lower()=='y'
     G2G_ENABLED=GREEK_MODE and input('Use your installed LOCAL G2G AI model? [y/N]: ').strip().lower()=='y'
     G2G_TOOL=G2GManager() if G2G_ENABLED else None
     MB_ENABLED=input('MusicBrainz extra artist/title metadata for this folder? [Y/n] (optional; slower): ').strip().lower() not in {'n','no'}
+    global MB_RETRY_AT,MB_DISABLED_REASON,MB_FAILURE_STREAK
+    MB_RETRY_AT=0.0
+    MB_DISABLED_REASON=None
+    MB_FAILURE_STREAK=0
+    MB_CACHE.clear()
+    MB_CACHE_DURATIONS.clear()
+    MB_DEFERRED.clear()
     MB_DISK_CACHE=MusicBrainzDiskCache(folder) if MB_ENABLED else None
     mode=input(f'Search mode: FAST (5 useful providers) or FULL (all {len(PROVIDERS)})? [F/full]: ').strip().lower()
     legacy_selected=PROVIDERS if mode in {'full','all','12','a'} else FAST_PROVIDERS
@@ -2594,13 +2917,17 @@ def main(*, profile_database=None):
     # Existing primary LRC files and filename-LIVE are always excluded first.
     print(f'PREFLIGHT DISCOVERY: {len(all_mp3):,} audio paths found; checking filenames...',flush=True)
     candidates=[]; live_skipped=[]; already_have=0; metadata_cache={}
+    existing=unusable=0
     for scanned,track in enumerate(all_mp3,1):
         check_stop()
+        sidecar=_primary_lrc_state(track)
+        if sidecar is True:existing+=1
+        if sidecar is False:unusable+=1
         if is_live_track(track.stem):
             live_skipped.append(track)
-        elif track.with_suffix('.lrc').exists():
+        elif sidecar is True:
             already_have+=1
-        else:
+        elif sidecar is None:
             candidates.append(track)
         if scanned%250==0 or scanned==len(all_mp3):
             print(f'PREFLIGHT DISCOVERY: {scanned:,}/{len(all_mp3):,} filenames checked; '
@@ -2611,7 +2938,9 @@ def main(*, profile_database=None):
             raise ValueError('Selective retry supports normal online action 1 only')
         candidates=filter_selected_tracks(folder,candidates,selected_manifest)
         print(f'EXPLICIT SELECTIVE RETRY: exactly {len(candidates)} requested eligible tracks; never whole-folder fallback.',flush=True)
-    if not candidates:return
+    if not candidates:
+        _empty_summary(all_mp3,existing,len(live_skipped),len(collisions),unusable)
+        return
     howmany=input('How many missing songs? [20 for test, A for all]: ').strip().lower()
     limit=None
     if howmany!='a':
@@ -2624,17 +2953,27 @@ def main(*, profile_database=None):
     def snapshot_metadata(track):
         track_stamps[track]=_audio_stamp(track)
         return song_info(track)
-    missing,metadata_cache,tag_live=bounded_preflight_metadata(
-        candidates,limit,snapshot_metadata,is_live_track,check_stop,
-        lambda msg:print(msg,flush=True))
+    start_incremental_index(folder)
+    try:
+        missing,metadata_cache,tag_live=bounded_preflight_metadata(
+            candidates,limit,snapshot_metadata,is_live_track,check_stop,
+            lambda msg:print(msg,flush=True))
+    finally:
+        if LIBRARY_INDEX is not None:
+            try:
+                LIBRARY_INDEX.finish_preflight()
+                stats=LIBRARY_INDEX.stats
+                print('INCREMENTAL LIBRARY: cached metadata:',stats['metadata_hits'],
+                      'new reads:',stats['metadata_misses'],flush=True)
+            except sqlite3.Error as ex:
+                _disable_incremental_index(ex)
     live_skipped.extend(tag_live)
     print(f'PREFLIGHT COMPLETE: {len(missing):,} songs queued; '
           f'{already_have:,} existing LRC; {len(live_skipped):,} LIVE skipped '
           f'(metadata checked only for selected range).',flush=True)
-    if not missing:return
-    # Build the incremental index only for the selected run. Smart Library's
-    # separate full-library scan remains the way to index the entire collection.
-    start_incremental_index(folder,missing)
+    if not missing:
+        _empty_summary(all_mp3,existing,len(live_skipped),len(collisions),unusable)
+        return
     global LRCLIB_EXACT_FALLBACK
     LRCLIB_EXACT_FALLBACK = input('Optional LRCLIB exact-signature fallback after existing searches? [y/N] (extra HTTP request): ').strip().lower()=='y'
     # All user choices are collected here, BEFORE local AI inference or network calls.
@@ -2714,9 +3053,14 @@ def main(*, profile_database=None):
     # still match the prior run. A truncated JSONL tail is safely ignored.
     config_dir=program_folder()
     checkpoint_config=checkpoint_signature(VERSION,{
+        'matching_policy':MATCH_REVISION,'lrclib_policy':LRCLIB_REVISION,
         'mode':'staged' if staged_mode else 'normal',
         'greek':GREEK_MODE,'local_ai':G2G_ENABLED,'musicbrainz':MB_ENABLED,
+        **({'metadata_policy':'nonblocking-recovery-1'} if MB_ENABLED else {}),
+        **({'tencent_available':OPTIONAL_TENCENT_AVAILABLE} if 'Tencent' in ACTIVE_PROVIDERS else {}),
         'providers':sorted(ACTIVE_PROVIDERS),'recovery_wait':COMPLETE_FIRST_PASS,
+        **({'response_policy':PROVIDER_RESPONSE_REVISION}
+           if CHECKED_SOURCES.intersection(ACTIVE_PROVIDERS) else {}),
         # Completed source coverage remains valid if only its order changes.
         'provider_order_mode':order_label,
         'history':HISTORY_ENABLED,'provider_order':order_label,
@@ -2737,10 +3081,12 @@ def main(*, profile_database=None):
         checkpoint.entries={};checkpoint.loaded=0
     if checkpoint.loaded:
         print(f'Resumable checkpoint: {checkpoint.loaded} matching song/stage entries; '
-              'completed unchanged work will be reused. File: {checkpoint.path}',flush=True)
+              f'completed unchanged work will be reused. File: {checkpoint.path}',flush=True)
     pending=list(missing)
     reviewed_by_song=set()  # review presence must survive every later timeout
     retry_by_song={}  # MP3 -> ONLY the actual timed-out providers
+    replayed_timeouts=set()
+    incomplete_by_song={}  # non-timeout gaps must survive a different provider's retry
     completed_by_song={}  # help classify later-round failure accurately
     interrupted=False
     stage_counts=StageCounters()
@@ -2784,7 +3130,9 @@ def main(*, profile_database=None):
                         print(stage_counts.add(path,'SERVER_ERROR',reviewed=False),flush=True)
                         return True
                 if skip_changed_audio():continue
-                previous=checkpoint.get(path,rnd)
+                retry_phase=(rnd==3) if staged_mode else (rnd>1)
+                previous=checkpoint.get(path,rnd) if not retry_phase or path in replayed_timeouts else None
+                replayed_timeouts.discard(path)
                 if previous:
                     # A completed stage is not re-run on a restarted session.
                     # Replay its exact results into this run's final reports.
@@ -2795,6 +3143,10 @@ def main(*, profile_database=None):
                         if len(row)>5 and row[5]:
                             prior_calls=tuple(row[5].split(' | '))
                             lrclib_attempt_log.append((path,prior_calls))
+                            for prior_call in prior_calls:
+                                name,_,result=prior_call.partition('=')
+                                if result.startswith(('ERROR','SKIPPED','UNAVAILABLE')):
+                                    incomplete_by_song.setdefault(path,set()).add(name)
                             previous_completed=completed_by_song.get(path,set())
                             completed_by_song[path]=previous_completed | {
                                 item.split('=',1)[0] for item in prior_calls
@@ -2808,9 +3160,9 @@ def main(*, profile_database=None):
                     if previous.get('reviewed'):
                         reviewed_by_song.add(path)
                     if previous['status']=='TIMEOUT':
-                        retry_by_song[path]=set(previous.get('retry_targets',[]))
-                    if offline_stage or (previous['status']=='TIMEOUT'
-                                         and previous.get('retry_targets') and rnd<3):
+                        replayed_timeouts.add(path)
+                        retry_by_song[path]=set(previous['retry_targets'])
+                    if offline_stage or previous['status']=='TIMEOUT':
                         pending.append(path)
                     progress.complete(0,checkpoint=True)
                     print(f'    CHECKPOINT: {previous["status"]} (no repeat requests)',flush=True)
@@ -2818,10 +3170,11 @@ def main(*, profile_database=None):
                     print(stage_counts.add(path,previous['status'],reviewed=any(len(r)>6 and r[6] for r in previous.get('review_rows',[]))),flush=True)
                     continue
                 review=CandidateReview();status='TIMEOUT';detail='';calls=[];hit=None
+                metadata_deferred=False
+                installed=False
                 new_retry=set();call_timings=[];call_traces=[]
                 provider_start=len(provider_rows)
                 http_start=len(http_rows)
-                retry_phase=(rnd==3) if staged_mode else (rnd>1)
                 target_providers=retry_by_song.pop(path,None) if retry_phase else None
                 if retry_phase:
                     print('    Retry ONLY:',', '.join(sorted(target_providers or [])),flush=True)
@@ -2857,7 +3210,7 @@ def main(*, profile_database=None):
                             elif hit:
                                 status='SAVED'
                                 detail='Verified OFFLINE LRCLIB match'
-                                calls=['LRCLIB_LOCAL=SAVED']
+                                calls=['LRCLIB_LOCAL=VERIFIED_MATCH']
                             elif review.items:
                                 status='REVIEW_AVAILABLE'
                                 detail='Unverified offline candidates for review'
@@ -2872,6 +3225,7 @@ def main(*, profile_database=None):
                                 title,artist,album,duration,review,
                                 only_providers=target_providers,retry_targets=new_retry,
                                 timings=call_timings,request_traces=call_traces)
+                            metadata_deferred=MB_ENABLED and (normalize(title),normalize(artist)) in MB_DEFERRED
                             check_stop()
                             # Existing candidates from any previous stage remain
                             # review-worthy even if another provider says NO_MATCH.
@@ -2883,7 +3237,7 @@ def main(*, profile_database=None):
                         if hit:
                             try:
                                 check_stop()
-                                save_hit(path,hit);saved+=1
+                                save_hit(path,hit);installed=True;saved+=1
                                 source_name=str(hit.provider).split(" (",1)[0]
                                 print(f"      {source_name}: LRC_INSTALLED | actual .lrc sidecar created | saved",flush=True)
                             except FileExistsError:status='EXISTS';detail='LRC appeared during the run'
@@ -2899,25 +3253,45 @@ def main(*, profile_database=None):
                 except Exception as ex:
                     if skip_changed_audio():continue
                     status='SERVER_ERROR';detail=f'Unexpected error {type(ex).__name__}: {str(ex)[:120]}'
+                if hit:
+                    publication=('SAVED' if installed else
+                                 'EXISTS' if status=='EXISTS' else 'WRITE_FAILED')
+                    calls=[c.partition('=')[0]+'='+publication
+                           if c.partition('=')[2] in ('SAVED','VERIFIED_MATCH') else c for c in calls]
                 if review.items:
                     reviewed_by_song.add(path)
                 if status in {'NOT_FOUND','NOT_FOUND_PARTIAL'} and path in reviewed_by_song:
                     status='REVIEW_PARTIAL'
                     detail+='; candidate(s) from an earlier or current round need review'
+                # Only timeout sources are retried. A clean answer on retry
+                # cannot erase an earlier disconnect at another provider.
+                gaps=incomplete_by_song.setdefault(path,set())
+                for call in calls:
+                    name,_,result=call.partition('=')
+                    if result.startswith(('ERROR','SKIPPED','UNAVAILABLE')):gaps.add(name)
+                    elif result in ('SAVED','NO_MATCH','CACHED_NO_MATCH','REVIEW_AVAILABLE'):
+                        gaps.discard(name)
+                if gaps and status in ('NOT_FOUND','REVIEW_AVAILABLE'):
+                    status='REVIEW_PARTIAL' if path in reviewed_by_song else 'NOT_FOUND_PARTIAL'
+                    detail+='; incomplete sources: '+', '.join(sorted(gaps))
                 previous_completed=completed_by_song.get(path,set())
-                now_completed={x.split('=',1)[0] for x in calls if x.endswith('=NO_MATCH')}
+                now_completed={x.split('=',1)[0] for x in calls if x.endswith(('=NO_MATCH','=CACHED_NO_MATCH'))}
                 completed_by_song[path]=previous_completed | now_completed
                 if rnd>1 and status in {'SERVER_ERROR','DEFERRED_RATE_LIMIT'} and previous_completed:
                     status='NOT_FOUND_PARTIAL'
                     detail+='; earlier sources completed NO_MATCH, retry source unavailable'
+                if path in reviewed_by_song and (status in ('SERVER_ERROR','DEFERRED_RATE_LIMIT','NOT_FOUND_PARTIAL')
+                                                 or (status=='TIMEOUT' and rnd==3)):
+                    status='REVIEW_PARTIAL'
+                    detail+='; candidate(s) still require review'
                 states[path]=(status,detail)
                 lrclib_attempt_log.append((path,tuple(calls)))
                 if status=='TIMEOUT' and new_retry:
                     retry_by_song[path]=new_retry
                 stage_reviews=export_review_candidates(path,rnd,review)
                 reviews.extend(stage_reviews)
-                stage_row=[str(path),rnd,status,detail,hit.provider if hit else '',
-                           ' | '.join(calls),hit.search_variation if hit else '']
+                stage_row=[str(path),rnd,status,detail,hit.provider if installed else '',
+                           ' | '.join(calls),hit.search_variation if installed else '']
                 rows.append(stage_row)
                 for call_index,outcome in enumerate(calls):
                     prov,result=(outcome.split('=',1)+[''])[:2]
@@ -2945,7 +3319,8 @@ def main(*, profile_database=None):
                 # next track; old stage rows are replayed from this same file.
                 checkpoint.save(path,rnd,status,detail,new_retry,
                     path in reviewed_by_song,stage_row,stage_reviews,
-                    provider_rows[provider_start:],http_rows[http_start:],expected_stamp=original)
+                    provider_rows[provider_start:],http_rows[http_start:],expected_stamp=original,
+                    metadata_deferred=metadata_deferred)
                 # Only real per-provider completed outcomes count. Cached,
                 # skipped and 401/429 circuit responses do not boost scores.
                 provider_performance.record_rows(
@@ -2971,7 +3346,7 @@ def main(*, profile_database=None):
     finally:
         STAGED_ONLINE_MODE=False
         for path in missing:
-            if path.with_suffix('.lrc').exists():states[path]=('SAVED','LRC present')
+            if path.with_suffix('.lrc').exists():states.setdefault(path,('EXISTS','LRC present'))
             elif path not in states:states[path]=('INTERRUPTED','Not attempted because run was interrupted')
         for f,header,output in (
             (report,['MP3 path','round','status','reason','saved provider','provider outcomes','successful search variation'],rows),
@@ -2996,7 +3371,8 @@ def main(*, profile_database=None):
                 for source in source_order:
                     item=source_states[source]
                     if item is None:
-                        category='NOT_NEEDED_SAVED_EARLY' if ended_early or path.with_suffix('.lrc').exists() else 'NOT_REACHED'
+                        category=('NOT_NEEDED_SAVED_EARLY' if ended_early else
+                                  'NOT_NEEDED_EXISTS' if path.with_suffix('.lrc').exists() else 'NOT_REACHED')
                         result='';requests=0;summary=''
                     else:
                         result,requests,summary=item
@@ -3014,6 +3390,9 @@ def main(*, profile_database=None):
         print('REAL PROVIDER PERFORMANCE (verified saves, not review candidates):',
               performance_path)
         if MB_DISK_CACHE is not None:
+            if MB_DEFERRED:
+                print(f'MusicBrainz metadata unavailable or deferred for {len(MB_DEFERRED)} title/artist pairs. '
+                      'Original spellings retained. Deferred metadata can be checked on the next scan.')
             print(f'MusicBrainz persistent cache: {MB_DISK_CACHE.hits} hits, '
                   f'{MB_DISK_CACHE.misses} misses; file: {MB_DISK_CACHE.path}')
         print('FIRST-ATTEMPT COVERAGE:')
@@ -3042,17 +3421,19 @@ def main(*, profile_database=None):
                 writer.writerow([source,cnt['SAVED'],cnt['REVIEW'],cnt['NO_MATCH'],cnt['CACHED'],cnt['ERROR'],cnt['SKIPPED'],cnt['OTHER'],total,
                                  round(cnt['SECONDS'],2),round(cnt['SECONDS']/total,2) if total else 0])
         print('\n=============== FINAL SUMMARY ===============')
-        print('New LRC saved:',saved)
+        report_lrc_coverage(len(all_mp3),existing,saved,len(collisions),unusable)
         if HISTORY_ENABLED:print('Recent NO_MATCH history:',HISTORY_PATH)
         if G2G_TOOL:print('Local G2G cache:',G2G_TOOL.cache_file)
         print('LIVE tracks skipped (not searched):',len(live_skipped))
-        print('NOT FOUND (including partial coverage):',n)
-        print('UNFINISHED / TIMEOUT / SERVER ERRORS:',t)
+        print('NOT FOUND (completed searches):',n)
+        print('UNFINISHED / PARTIAL / TIMEOUT / SERVER ERRORS:',t)
+        print('PARTIAL WITHOUT CANDIDATES (included in unfinished):',
+              sum(states[p][0]=='NOT_FOUND_PARTIAL' for p in missing))
         print('REVIEW REQUIRED:',sum(states[p][0] in {'REVIEW_AVAILABLE','REVIEW_PARTIAL'} for p in missing))
         print('NOTE: NOT_FOUND_PARTIAL means at least one lyrics provider was unavailable; not proof the lyrics do not exist.')
         print('Not Found list:',folder/'LRC_Not_Found.txt')
         print('Skipped/no-metadata list:',folder/'LRC_Skipped.txt')
-        print('Timeout list:',folder/'LRC_Timeouts.txt')
+        print('Incomplete and timeout list:',folder/'LRC_Timeouts.txt')
         print('Review-needed list:',folder/'LRC_Review_Needed.txt')
         print('Correctly structured detailed CSV:',report)
         contribution=export_contribution(folder)
@@ -3086,11 +3467,11 @@ def main(*, profile_database=None):
 
         print('\n--- NOT FOUND (no accepted synchronized result) ---')
         for path in missing:
-            if states[path][0] in {'NOT_FOUND','NOT_FOUND_PARTIAL'} and not path.with_suffix('.lrc').exists():
+            if states[path][0]=='NOT_FOUND' and not path.with_suffix('.lrc').exists():
                 print('  '+path.name)
         print('\n--- TIMEOUT / INCOMPLETE ---')
         for path in missing:
-            if states[path][0] in {'TIMEOUT','DEFERRED_RATE_LIMIT','SERVER_ERROR','INTERRUPTED'} and not path.with_suffix('.lrc').exists():
+            if states[path][0] in {'TIMEOUT','DEFERRED_RATE_LIMIT','SERVER_ERROR','INTERRUPTED','NOT_FOUND_PARTIAL'} and not path.with_suffix('.lrc').exists():
                 print('  '+path.name+'  ['+states[path][0]+']')
         if blocked:print('Provider(s) disabled this run:',blocked)
         if interrupted:print('Interrupted by Ctrl+C; reports saved.')

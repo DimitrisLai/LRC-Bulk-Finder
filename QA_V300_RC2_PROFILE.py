@@ -46,7 +46,7 @@ def check_worker(command):
         out=track.with_suffix(".lrc").read_text(encoding="utf-8")
         assert out.startswith("[00:02.00] Δοκιμή\n[00:10.00] Δοκιμή\n"),out
         assert all(p.read_bytes()==body for p,body in originals.items())
-        print("PASS RC2 worker: invalid path blocked, broken MP3 isolated, Unicode WAV matched, chorus expanded, originals unchanged")
+        print("PASS standalone worker: invalid path blocked, broken MP3 isolated, Unicode WAV matched, chorus expanded, originals unchanged")
 
 
 if __name__=="__main__":

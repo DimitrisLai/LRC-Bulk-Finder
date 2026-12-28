@@ -1,4 +1,14 @@
 # Changelog
+
+## v3.0.0 Final · 28 December 2026
+
+- Compare uncertain matches in Candidate review and protect existing primary LRC files, including candidate-shaped names.
+- Keep different named remixes for review and count numbered alternatives on titles containing square brackets.
+- Stop and resume scans, retry incomplete lookups and detect replaced files during checkpoint replay.
+- Separate existing and new coverage, count successful writes and isolate unreadable audio during sampling.
+- Improve Greek and English status messages, Windows startup, timer cleanup and Greek Windows-1253 decoding.
+- Ship the Control Center and worker as a checked Windows x64 ZIP with a bilingual quick start and SHA-256 file.
+
 ## v2.9.9 — Candidate Review progress + selective Recycle Bin disposal
 
 - Determinate batch progress bar and processed/total percentage for primary promotion and alternative removal.
